@@ -130,7 +130,7 @@ pub fn ln(argc: i32, argv: *const *const u8) -> i32 {
 fn build_dest_path(dest_dir: &[u8], src: &[u8]) -> Option<Vec<u8>> {
     let basename_start = src
         .iter()
-        .rposition(|&c| c == b'/')
+        .rposition(|&c| io::is_sep(c))
         .map(|p| p + 1)
         .unwrap_or(0);
     let basename = &src[basename_start..];

@@ -12,7 +12,7 @@ fn posix_pwd_basic() {
     let result = run_in_dir(&["pwd"], dir.path());
     assert_success(&result);
     // Output should be an absolute path ending with newline
-    assert!(result.1.starts_with('/'));
+    assert!(std::path::Path::new(result.1.trim()).is_absolute());
     assert!(result.1.ends_with('\n'));
 }
 
@@ -23,7 +23,7 @@ fn posix_pwd_absolute() {
     assert_success(&result);
     let path = result.1.trim();
     assert!(
-        path.starts_with('/'),
+        std::path::Path::new(path).is_absolute(),
         "pwd output should be absolute path, got: {}",
         path
     );
@@ -41,7 +41,7 @@ fn posix_pwd_exit_success() {
 fn posix_pwd_logical() {
     let result = run(&["pwd", "-L"]);
     assert_success(&result);
-    assert!(result.1.trim().starts_with('/'));
+    assert!(std::path::Path::new(result.1.trim()).is_absolute());
 }
 
 /// POSIX: -P option (physical pathname, no symlinks)
@@ -49,5 +49,5 @@ fn posix_pwd_logical() {
 fn posix_pwd_physical() {
     let result = run(&["pwd", "-P"]);
     assert_success(&result);
-    assert!(result.1.trim().starts_with('/'));
+    assert!(std::path::Path::new(result.1.trim()).is_absolute());
 }

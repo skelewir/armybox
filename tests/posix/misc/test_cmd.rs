@@ -4,6 +4,7 @@
 
 use crate::posix::helpers::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 // =============================================================================
@@ -195,6 +196,7 @@ fn posix_test_file_writable() {
 }
 
 /// POSIX: "-x pathname - True if pathname is executable"
+#[cfg(unix)]
 #[test]
 fn posix_test_file_executable() {
     let dir = setup_test_env();

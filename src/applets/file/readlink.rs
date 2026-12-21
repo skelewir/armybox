@@ -60,7 +60,10 @@ mod tests {
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -127,7 +130,7 @@ mod tests {
         assert_eq!(output.status.code(), Some(0));
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
         // Should be absolute path
-        assert!(stdout.trim().starts_with('/'));
+        assert!(std::path::Path::new(stdout.trim()).is_absolute());
         cleanup(&dir);
     }
 

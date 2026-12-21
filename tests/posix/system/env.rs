@@ -24,7 +24,17 @@ fn posix_env_set_var() {
 /// POSIX: env -i ignore inherited environment
 #[test]
 fn posix_env_ignore() {
+    #[cfg(unix)]
     let result = run(&["env", "-i", "PATH=/bin", "env"]);
+    // Windows has no /bin/env: run armybox's own env.
+    #[cfg(windows)]
+    let result = run(&[
+        "env",
+        "-i",
+        "PATH=/bin",
+        get_armybox_path().to_str().unwrap(),
+        "env",
+    ]);
     assert_success(&result);
     // Should only have PATH set
     let lines: Vec<&str> = result.1.lines().collect();

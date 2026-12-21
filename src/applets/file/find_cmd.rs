@@ -445,7 +445,7 @@ fn diag(path: &[u8]) {
 
 /// Return the basename (final component) of a path.
 fn basename(p: &[u8]) -> &[u8] {
-    match p.iter().rposition(|&c| c == b'/') {
+    match p.iter().rposition(|&c| io::is_sep(c)) {
         Some(idx) if idx + 1 < p.len() => &p[idx + 1..],
         Some(_) => p, // trailing slash or "/" — keep as-is
         None => p,

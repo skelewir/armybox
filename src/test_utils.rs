@@ -42,10 +42,11 @@ pub mod test_helpers {
         } else {
             ("target/release/armybox", "target/debug/armybox")
         };
-        let own = manifest_dir.join(own);
+        let exe = |p: &str| manifest_dir.join(std::format!("{p}{}", std::env::consts::EXE_SUFFIX));
+        let own = exe(own);
         if own.exists() {
             return own;
         }
-        manifest_dir.join(other)
+        exe(other)
     }
 }

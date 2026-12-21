@@ -43,7 +43,7 @@ pub fn dirname(argc: i32, argv: *const *const u8) -> i32 {
     let mut end = path.len();
 
     // Remove trailing slashes
-    while end > 0 && path[end - 1] == b'/' {
+    while end > 0 && io::is_sep(path[end - 1]) {
         end -= 1;
     }
 
@@ -56,7 +56,7 @@ pub fn dirname(argc: i32, argv: *const *const u8) -> i32 {
     // Find last /
     let mut last_slash = None;
     for i in 0..end {
-        if path[i] == b'/' {
+        if io::is_sep(path[i]) {
             last_slash = Some(i);
         }
     }
@@ -69,7 +69,7 @@ pub fn dirname(argc: i32, argv: *const *const u8) -> i32 {
         Some(i) => {
             // Remove trailing slashes from directory part
             let mut dir_end = i;
-            while dir_end > 1 && path[dir_end - 1] == b'/' {
+            while dir_end > 1 && io::is_sep(path[dir_end - 1]) {
                 dir_end -= 1;
             }
             io::write_all(1, &path[..dir_end]);

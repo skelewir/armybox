@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(output.status.code(), Some(0));
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
         // Absolute path should start with /
-        assert!(stdout.trim().starts_with('/'));
+        assert!(std::path::Path::new(stdout.trim()).is_absolute());
     }
 
     #[test]
@@ -162,7 +162,7 @@ mod tests {
 
         assert_eq!(output.status.code(), Some(0));
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.trim().starts_with('/'));
+        assert!(std::path::Path::new(stdout.trim()).is_absolute());
     }
 
     #[test]

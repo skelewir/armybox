@@ -235,6 +235,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_mkdir_mode() {
         let armybox = get_armybox_path();
@@ -262,6 +263,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // a user may create folders in a drive root on Windows
     fn test_mkdir_no_permission() {
         let armybox = get_armybox_path();
         if !armybox.exists() {

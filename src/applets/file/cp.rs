@@ -179,7 +179,7 @@ fn build_dest_path(dest_dir: &[u8], src: &[u8], buf: &mut [u8]) -> usize {
     // Find basename of source
     let basename_start = src
         .iter()
-        .rposition(|&c| c == b'/')
+        .rposition(|&c| io::is_sep(c))
         .map(|p| p + 1)
         .unwrap_or(0);
 

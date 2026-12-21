@@ -191,7 +191,6 @@ unsafe extern "C" {
     fn _fullpath(abs: *mut c_char, rel: *const c_char, n: size_t) -> *mut c_char;
     fn _access(path: *const c_char, mode: c_int) -> c_int;
     fn _chmod(path: *const c_char, mode: c_int) -> c_int;
-    fn _utime64(path: *const c_char, times: *const [i64; 2]) -> c_int;
     fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int;
     fn _errno() -> *mut c_int;
     fn _localtime64_s(out: *mut tm, t: *const i64) -> c_int;
@@ -200,6 +199,9 @@ unsafe extern "C" {
     fn _gmtime64(t: *const i64) -> *mut tm;
     fn _mktime64(t: *mut tm) -> i64;
     fn _setmode(fd: c_int, mode: c_int) -> c_int;
+    fn _set_invalid_parameter_handler(
+        h: Option<extern "C" fn(*const u16, *const u16, *const u16, c_uint, usize)>,
+    ) -> Option<extern "C" fn(*const u16, *const u16, *const u16, c_uint, usize)>;
     fn _get_osfhandle(fd: c_int) -> isize;
     fn __p__environ() -> *mut *mut *mut c_char;
 }
@@ -244,6 +246,8 @@ unsafe extern "system" {
         ov: *mut c_void,
     ) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    fn SetFileTime(h: Handle, c: *const u64, a: *const u64, w: *const u64) -> i32;
+    fn GetFinalPathNameByHandleA(h: Handle, buf: *mut u8, n: u32, flags: u32) -> u32;
     fn GetFileInformationByHandle(h: Handle, info: *mut FileInfo) -> i32;
     fn WideCharToMultiByte(
         cp: u32,
@@ -320,7 +324,19 @@ static mut CONSOLE: [bool; 3] = [false; 3];
 
 /// Put stdio in binary mode (no CRLF translation) and note which of
 /// stdout/stderr are consoles; writes to those go out as UTF-16.
+/// UCRT ends the process on a bad argument (such as fd -1) by default.
+/// Do nothing instead, so the call fails with errno as POSIX expects.
+extern "C" fn ignore_invalid_parameter(
+    _: *const u16,
+    _: *const u16,
+    _: *const u16,
+    _: c_uint,
+    _: usize,
+) {
+}
+
 pub fn init() {
+    unsafe { _set_invalid_parameter_handler(Some(ignore_invalid_parameter)) };
     for fd in 0..3 {
         unsafe {
             _setmode(fd, O_BINARY);
@@ -351,7 +367,19 @@ pub unsafe fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
     if (fd == 1 || fd == 2) && unsafe { CONSOLE[fd as usize] } {
         return unsafe { write_console(fd, buf as *const u8, n) };
     }
-    unsafe { _write(fd, buf, n as c_uint) as ssize_t }
+    let r = unsafe { _write(fd, buf, n as c_uint) as ssize_t };
+    // Windows has no SIGPIPE: end the process like the signal would, so
+    // "yes | head" stops when head exits.
+    if r < 0 && matches!(unsafe { GetLastError() }, 109 | 232) {
+        unsafe { _exit(128 + 13) };
+    }
+    r
+}
+
+/// Only a real console is a terminal (UCRT _isatty also says yes for NUL).
+pub unsafe fn isatty(fd: c_int) -> c_int {
+    let mut mode = 0;
+    (unsafe { GetConsoleMode(_get_osfhandle(fd), &mut mode) } != 0) as c_int
 }
 
 /// UTF-8 to the console as UTF-16, so output shows right in any code page.
@@ -603,18 +631,32 @@ pub unsafe fn chown(_path: *const c_char, _uid: uid_t, _gid: gid_t) -> c_int {
     0
 }
 
+/// Set the access and modification times to the microsecond.
 pub unsafe fn utimes(path: *const c_char, tv: *const timeval) -> c_int {
-    let t = if tv.is_null() {
-        let mut now = timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        unsafe { gettimeofday(&mut now, null_mut()) };
-        [now.tv_sec; 2]
-    } else {
-        unsafe { [(*tv).tv_sec, (*tv.add(1)).tv_sec] }
+    let mut now = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
     };
-    unsafe { _utime64(path, &t) }
+    let t = if tv.is_null() {
+        unsafe { gettimeofday(&mut now, null_mut()) };
+        [now; 2]
+    } else {
+        unsafe { [*tv, *tv.add(1)] }
+    };
+    // Unix microseconds -> FILETIME (100 ns ticks since 1601).
+    let ft =
+        |t: &timeval| (t.tv_sec * 10_000_000 + t.tv_usec * 10 + 116_444_736_000_000_000) as u64;
+    let (a, m) = (ft(&t[0]), ft(&t[1]));
+    let h = unsafe { CreateFileA(path, 0x100, 7, null(), 3, 0x0200_0000, 0) };
+    if h == INVALID_HANDLE {
+        return fail();
+    }
+    let ok = unsafe { SetFileTime(h, null(), &a, &m) } != 0;
+    if !ok {
+        fail();
+    }
+    unsafe { CloseHandle(h) };
+    if ok { 0 } else { -1 }
 }
 
 // ============================================================================
@@ -761,12 +803,49 @@ pub unsafe fn readlink(path: *const c_char, buf: *mut c_char, n: size_t) -> ssiz
     r as ssize_t
 }
 
+/// The absolute path with links resolved.
 pub unsafe fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
-    if unsafe { GetFileAttributesA(path) } == INVALID_ATTRS {
+    let h = unsafe { CreateFileA(path, 0, 7, null(), 3, 0x0200_0000, 0) };
+    if h == INVALID_HANDLE {
         fail();
         return null_mut();
     }
-    unsafe { _fullpath(resolved, path, PATH_MAX) }
+    let mut full = [0u8; PATH_MAX];
+    let n = unsafe { GetFinalPathNameByHandleA(h, full.as_mut_ptr(), PATH_MAX as u32, 0) } as usize;
+    unsafe { CloseHandle(h) };
+    if n == 0 || n >= PATH_MAX {
+        set_errno(ENAMETOOLONG);
+        return null_mut();
+    }
+    // "\\\\?\\C:\\x" -> "C:\\x", "\\\\?\\UNC\\s\\x" -> "\\\\s\\x"
+    let p = &full[..n];
+    let (skip, unc) = if p.starts_with(b"\\\\?\\UNC\\") {
+        (7, true)
+    } else if p.starts_with(b"\\\\?\\") {
+        (4, false)
+    } else {
+        (0, false)
+    };
+    let out = if resolved.is_null() {
+        unsafe { malloc(PATH_MAX) as *mut c_char }
+    } else {
+        resolved
+    };
+    if out.is_null() {
+        set_errno(ENOMEM);
+        return null_mut();
+    }
+    let mut o = 0;
+    if unc {
+        unsafe { *out = b'\\' as c_char };
+        o = 1;
+    }
+    for &c in &p[skip..] {
+        unsafe { *out.add(o) = c as c_char };
+        o += 1;
+    }
+    unsafe { *out.add(o) = 0 };
+    out
 }
 
 pub unsafe fn getcwd(buf: *mut c_char, n: size_t) -> *mut c_char {

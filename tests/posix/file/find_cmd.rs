@@ -4,6 +4,7 @@
 
 use crate::posix::helpers::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 /// POSIX: "The find utility shall recursively descend the directory hierarchy"
@@ -180,6 +181,7 @@ fn posix_find_size() {
 }
 
 /// POSIX: find -perm mode
+#[cfg(unix)]
 #[test]
 fn posix_find_perm() {
     let dir = setup_test_env();

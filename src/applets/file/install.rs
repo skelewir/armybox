@@ -111,6 +111,7 @@ mod tests {
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -176,6 +177,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_install_with_mode() {
         let armybox = get_armybox_path();

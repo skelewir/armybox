@@ -86,6 +86,7 @@ fn posix_ln_exit_error() {
 }
 
 /// POSIX: ln without -s creates hard link
+#[cfg(unix)]
 #[test]
 fn posix_ln_hard_link_inode() {
     let dir = setup_test_env();
@@ -160,6 +161,7 @@ fn posix_ln_sf() {
 
 /// POSIX: ln (hard link, no -s) into a directory target names the link
 /// after the source's basename and does not truncate the destination path.
+#[cfg(unix)]
 #[test]
 fn posix_ln_hard_link_to_directory() {
     let dir = setup_test_env();

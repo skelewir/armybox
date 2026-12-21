@@ -305,6 +305,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_truncate_fifo_does_not_hang() {
         let armybox = get_armybox_path();

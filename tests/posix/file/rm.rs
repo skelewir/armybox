@@ -4,6 +4,7 @@
 
 use crate::posix::helpers::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 /// POSIX: "The rm utility shall remove the directory entry..."
@@ -41,6 +42,7 @@ fn posix_rm_force_nonexistent() {
 }
 
 /// POSIX: rm -f force removes read-only file
+#[cfg(unix)]
 #[test]
 fn posix_rm_force_readonly() {
     let dir = setup_test_env();

@@ -114,11 +114,18 @@ mod tests {
             return;
         }
 
-        // Use head to limit output
-        let output = Command::new("sh")
-            .args(["-c", &format!("{} yes | head -n 5", armybox.display())])
+        // Pipe yes into head without a shell; yes must end when head exits.
+        let mut yes = Command::new(&armybox)
+            .arg("yes")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = Command::new(&armybox)
+            .args(["head", "-n", "5"])
+            .stdin(yes.stdout.take().unwrap())
             .output()
             .unwrap();
+        let _ = yes.wait();
 
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = stdout.lines().collect();

@@ -365,6 +365,7 @@ mod tests {
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -387,6 +388,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_basic() {
         let armybox = get_armybox_path();
@@ -409,6 +411,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_restrictive() {
         let armybox = get_armybox_path();
@@ -431,6 +434,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_multiple_files() {
         let armybox = get_armybox_path();
@@ -493,6 +497,7 @@ mod tests {
         assert_ne!(output.status.code(), Some(0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_symbolic_add_execute() {
         let armybox = get_armybox_path();
@@ -516,6 +521,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_symbolic_remove_write() {
         let armybox = get_armybox_path();
@@ -539,6 +545,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_symbolic_set_all() {
         let armybox = get_armybox_path();
@@ -561,6 +568,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_symbolic_comma_separated() {
         let armybox = get_armybox_path();
@@ -584,6 +592,7 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_chmod_recursive() {
         let armybox = get_armybox_path();

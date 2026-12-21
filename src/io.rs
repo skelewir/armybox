@@ -142,6 +142,12 @@ pub fn read(fd: i32, buf: &mut [u8]) -> isize {
     unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
 }
 
+/// A path separator: '/', and on Windows also '\\'.
+#[inline]
+pub fn is_sep(c: u8) -> bool {
+    c == b'/' || (cfg!(windows) && c == b'\\')
+}
+
 /// Read entire file into Vec
 #[cfg(feature = "alloc")]
 pub fn read_all(fd: i32) -> Vec<u8> {

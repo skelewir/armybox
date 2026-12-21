@@ -4,6 +4,7 @@
 
 use crate::posix::helpers::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 /// POSIX: "The mkdir utility shall create the directories..."
@@ -40,6 +41,7 @@ fn posix_mkdir_parents_exists() {
 }
 
 /// POSIX: mkdir -m sets mode
+#[cfg(unix)]
 #[test]
 fn posix_mkdir_mode() {
     let dir = setup_test_env();

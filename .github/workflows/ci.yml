@@ -65,6 +65,8 @@ jobs:
       - run: cargo build-windows
       - run: target/release/armybox.exe --list
       - run: echo hello | target/release/armybox.exe tr a-z A-Z
+      # Unit and POSIX tests; the property tests take minutes on Windows
+      - run: cargo test --release --no-default-features --features windows --lib --test posix_tests
 
   # The rust-version every crate declares; keep in sync with the Cargo.toml files
   msrv:

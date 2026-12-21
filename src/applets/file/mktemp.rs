@@ -147,7 +147,12 @@ mod tests {
         assert_eq!(output.status.code(), Some(0));
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
         let path = stdout.trim();
+        #[cfg(unix)]
         assert!(path.starts_with("/tmp/tmp."));
+        #[cfg(windows)]
+        assert!(
+            std::path::Path::new(path).starts_with(std::env::temp_dir()) && path.contains("\\tmp.")
+        );
         // Clean up created file
         let _ = fs::remove_file(path);
     }

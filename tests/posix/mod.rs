@@ -14,6 +14,7 @@ pub use helpers::{get_armybox_path, setup_test_env};
 
 mod file;
 mod misc;
+#[cfg(unix)] // process applets are not in the Windows build
 mod process;
 mod system;
 mod text;

@@ -57,8 +57,14 @@ mod tests {
             return;
         }
 
-        let system_output = Command::new("whoami").output().unwrap();
-        let system_user = std::string::String::from_utf8_lossy(&system_output.stdout);
+        // Windows whoami prints "domain\\user": compare with USERNAME there.
+        #[cfg(windows)]
+        let system_user = std::env::var("USERNAME").unwrap();
+        #[cfg(not(windows))]
+        let system_user = {
+            let system_output = Command::new("whoami").output().unwrap();
+            std::string::String::from_utf8_lossy(&system_output.stdout).into_owned()
+        };
 
         let output = Command::new(&armybox).args(["whoami"]).output().unwrap();
 

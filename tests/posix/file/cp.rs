@@ -4,6 +4,7 @@
 
 use crate::posix::helpers::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 /// POSIX: "The cp utility shall copy... source_file to target"
@@ -37,6 +38,7 @@ fn posix_cp_to_directory() {
 }
 
 /// POSIX: cp -f force overwrite
+#[cfg(unix)]
 #[test]
 fn posix_cp_force() {
     let dir = setup_test_env();
@@ -75,6 +77,7 @@ fn posix_cp_recursive() {
 }
 
 /// POSIX: cp -p preserve attributes
+#[cfg(unix)]
 #[test]
 fn posix_cp_preserve() {
     let dir = setup_test_env();
@@ -192,6 +195,7 @@ fn posix_cp_interactive_flag() {
 }
 
 /// POSIX: cp -L follows symbolic links
+#[cfg(unix)]
 #[test]
 fn posix_cp_follow_symlinks() {
     let dir = setup_test_env();
@@ -209,6 +213,7 @@ fn posix_cp_follow_symlinks() {
 }
 
 /// POSIX: cp -P preserves symbolic links
+#[cfg(unix)]
 #[test]
 fn posix_cp_preserve_symlinks() {
     let dir = setup_test_env();

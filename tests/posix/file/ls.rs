@@ -4,6 +4,7 @@
 
 use crate::posix::helpers::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 /// POSIX: "The ls utility shall write... the names of the files..."
@@ -160,6 +161,7 @@ fn posix_ls_size_sort() {
 }
 
 /// POSIX: ls -F appends indicator
+#[cfg(unix)]
 #[test]
 fn posix_ls_classify() {
     let dir = setup_test_env();

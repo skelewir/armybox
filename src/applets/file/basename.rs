@@ -52,7 +52,7 @@ pub fn basename(argc: i32, argv: *const *const u8) -> i32 {
     let mut end = path.len();
 
     // Remove trailing slashes
-    while end > 0 && path[end - 1] == b'/' {
+    while end > 0 && io::is_sep(path[end - 1]) {
         end -= 1;
     }
 
@@ -64,7 +64,7 @@ pub fn basename(argc: i32, argv: *const *const u8) -> i32 {
 
     // Find last /
     for i in 0..end {
-        if path[i] == b'/' {
+        if io::is_sep(path[i]) {
             start = i + 1;
         }
     }

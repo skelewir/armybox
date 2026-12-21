@@ -343,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the binary is PE, not ELF, on Windows
     fn test_readelf_self() {
         let armybox = get_armybox_path();
         if !armybox.exists() {

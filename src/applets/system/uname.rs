@@ -114,7 +114,7 @@ mod tests {
 
         assert_eq!(output.status.code(), Some(0));
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("Linux"));
+        assert!(stdout.contains(if cfg!(windows) { "Windows_NT" } else { "Linux" }));
     }
 
     #[test]
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(output.status.code(), Some(0));
         let stdout = std::string::String::from_utf8_lossy(&output.stdout);
         // Should contain kernel name, hostname, release, machine
-        assert!(stdout.contains("Linux"));
+        assert!(stdout.contains(if cfg!(windows) { "Windows_NT" } else { "Linux" }));
     }
 
     #[test]
