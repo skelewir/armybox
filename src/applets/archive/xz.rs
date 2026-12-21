@@ -323,7 +323,7 @@ struct LzmaEncoder {
     is_rep1: [u16; NUM_STATES],
     is_rep2: [u16; NUM_STATES],
     pos_slot: [[u16; 64]; 4], // 4 len categories, 64 slots
-    pos_special: [u16; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX],
+    pos_special: [u16; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX + 1],
     pos_align: [u16; ALIGN_TABLE_SIZE],
     len_enc: LenEncoder,
     rep_len_enc: LenEncoder,
@@ -482,7 +482,7 @@ impl LzmaEncoder {
             is_rep1: [0; NUM_STATES],
             is_rep2: [0; NUM_STATES],
             pos_slot: [[0; 64]; 4],
-            pos_special: [0; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX],
+            pos_special: [0; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX + 1],
             pos_align: [0; ALIGN_TABLE_SIZE],
             len_enc: LenEncoder::new(),
             rep_len_enc: LenEncoder::new(),
@@ -550,9 +550,14 @@ impl LzmaEncoder {
             for i in (0..8).rev() {
                 match_bit = ((match_byte >> i) & 1) as usize;
                 let bit = ((byte >> i) & 1) as u32;
-                rc.encode_bit(&mut probs[offset + (match_bit << 8) + symbol as usize], bit);
+                rc.encode_bit(
+                    &mut probs[offset + ((match_bit << 8) & offset) + symbol as usize],
+                    bit,
+                );
                 symbol = (symbol << 1) | bit;
-                offset &= (0usize.wrapping_sub(((match_bit as u32) ^ bit) as usize)) & 0x100;
+                if match_bit as u32 != bit {
+                    offset = 0;
+                }
             }
         }
         self.state = state_update_literal(self.state);
@@ -576,7 +581,7 @@ impl LzmaEncoder {
             let pos_reduced = dist - base;
 
             if pos_slot < END_POS_MODEL_INDEX as u32 {
-                // Index into pos_special: base - pos_slot (not base - pos_slot - 1)
+                // Tree index i (from 1) is SDK index base - pos_slot - 1 + i
                 encode_tree_reverse(
                     rc,
                     &mut self.pos_special[(base - pos_slot) as usize..],
@@ -750,15 +755,8 @@ fn lzma_compress(data: &[u8], dict_size: u32) -> Vec<u8> {
         }
     }
 
-    // Encode end marker
-    let pos_state = pos & ((1 << enc.pb) - 1);
-    rc.encode_bit(&mut enc.is_match[enc.state][pos_state], 1);
-    rc.encode_bit(&mut enc.is_rep[enc.state], 0);
-    enc.len_enc.encode(&mut rc, MATCH_LEN_MIN, pos_state);
-    encode_tree(&mut rc, &mut enc.pos_slot[0], 6, 63); // Slot 63 is end marker
-    rc.encode_direct(0x3FFFFFF, 26); // End marker distance
-    encode_tree_reverse(&mut rc, &mut enc.pos_align, NUM_ALIGN_BITS, 0xF);
-
+    // No end marker: the size is known (.lzma header, LZMA2 chunk), and
+    // LZMA2 forbids it.
     rc.finish();
 
     let mut result = header;
@@ -775,7 +773,7 @@ struct LzmaDecoder {
     is_rep1: [u16; NUM_STATES],
     is_rep2: [u16; NUM_STATES],
     pos_slot: [[u16; 64]; 4],
-    pos_special: [u16; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX],
+    pos_special: [u16; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX + 1],
     pos_align: [u16; ALIGN_TABLE_SIZE],
     len_dec: LenDecoder,
     rep_len_dec: LenDecoder,
@@ -808,13 +806,13 @@ impl LzmaDecoder {
             is_rep1: [0; NUM_STATES],
             is_rep2: [0; NUM_STATES],
             pos_slot: [[0; 64]; 4],
-            pos_special: [0; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX],
+            pos_special: [0; NUM_FULL_DISTANCES - END_POS_MODEL_INDEX + 1],
             pos_align: [0; ALIGN_TABLE_SIZE],
             len_dec: LenDecoder::new(),
             rep_len_dec: LenDecoder::new(),
             literal,
             state: 0,
-            reps: [0; 4],
+            reps: [1; 4], // rep distances are 1-based; LZMA starts them at 1
             dict_size,
             lc,
             lp,
@@ -861,9 +859,12 @@ impl LzmaDecoder {
             let mut offset = 0x100usize;
             for i in (0..8).rev() {
                 let match_bit = ((match_byte >> i) & 1) as usize;
-                let bit = rc.decode_bit(&mut probs[offset + (match_bit << 8) + symbol]) as usize;
+                let bit = rc.decode_bit(&mut probs[offset + ((match_bit << 8) & offset) + symbol])
+                    as usize;
                 symbol = (symbol << 1) | bit;
-                offset &= (0usize.wrapping_sub((match_bit ^ bit) as usize)) & 0x100;
+                if match_bit != bit {
+                    offset = 0;
+                }
             }
             Some((symbol - 0x100) as u8)
         }
@@ -881,7 +882,7 @@ impl LzmaDecoder {
         let mut dist = (2 | (pos_slot & 1)) << num_direct_bits;
 
         if pos_slot < END_POS_MODEL_INDEX as u32 {
-            // Index into pos_special: dist - pos_slot (not dist - pos_slot - 1)
+            // Tree index i (from 1) is SDK index dist - pos_slot - 1 + i
             let base_idx = (dist - pos_slot) as usize;
             if base_idx + (1 << num_direct_bits) > self.pos_special.len() {
                 return None;
@@ -920,8 +921,20 @@ fn lzma_decompress(data: &[u8], expected_size: Option<u64>) -> Option<Vec<u8>> {
         Vec::new()
     };
 
+    lzma_decode(&mut rc, &mut dec, &mut output, expected)?;
+    Some(output)
+}
+
+/// Decode into `output`, the dictionary, until it holds `end` bytes (or
+/// up to the end marker when `end` is `u64::MAX`).
+fn lzma_decode(
+    rc: &mut RangeDecoder,
+    dec: &mut LzmaDecoder,
+    output: &mut Vec<u8>,
+    end: u64,
+) -> Option<()> {
     loop {
-        if known_size && output.len() >= expected as usize {
+        if end != u64::MAX && output.len() >= end as usize {
             break;
         }
 
@@ -929,13 +942,13 @@ fn lzma_decompress(data: &[u8], expected_size: Option<u64>) -> Option<Vec<u8>> {
 
         if rc.decode_bit(&mut dec.is_match[dec.state][pos_state]) == 0 {
             // Literal
-            let byte = dec.decode_literal(&mut rc, &output, output.len())?;
+            let byte = dec.decode_literal(rc, output, output.len())?;
             output.push(byte);
             dec.state = state_update_literal(dec.state);
         } else if rc.decode_bit(&mut dec.is_rep[dec.state]) == 0 {
             // Match
-            let len = dec.len_dec.decode(&mut rc, pos_state);
-            let dist = dec.decode_distance(&mut rc, len)?;
+            let len = dec.len_dec.decode(rc, pos_state);
+            let dist = dec.decode_distance(rc, len)?;
 
             // End marker check
             if dist == 0xFFFFFFFF {
@@ -971,13 +984,13 @@ fn lzma_decompress(data: &[u8], expected_size: Option<u64>) -> Option<Vec<u8>> {
                     output.push(byte);
                     continue;
                 }
-                (dec.rep_len_dec.decode(&mut rc, pos_state), 0)
+                (dec.rep_len_dec.decode(rc, pos_state), 0)
             } else if rc.decode_bit(&mut dec.is_rep1[dec.state]) == 0 {
-                (dec.rep_len_dec.decode(&mut rc, pos_state), 1)
+                (dec.rep_len_dec.decode(rc, pos_state), 1)
             } else if rc.decode_bit(&mut dec.is_rep2[dec.state]) == 0 {
-                (dec.rep_len_dec.decode(&mut rc, pos_state), 2)
+                (dec.rep_len_dec.decode(rc, pos_state), 2)
             } else {
-                (dec.rep_len_dec.decode(&mut rc, pos_state), 3)
+                (dec.rep_len_dec.decode(rc, pos_state), 3)
             };
 
             // Move rep to front
@@ -999,7 +1012,7 @@ fn lzma_decompress(data: &[u8], expected_size: Option<u64>) -> Option<Vec<u8>> {
         }
     }
 
-    Some(output)
+    Some(())
 }
 
 /// XZ block header flags
@@ -1117,9 +1130,10 @@ fn lzma2_encode(data: &[u8], dict_size: u32) -> Vec<u8> {
 /// LZMA2 decoder
 fn lzma2_decode(data: &[u8], dict_size: u32) -> Option<Vec<u8>> {
     let mut output = Vec::new();
+    let mut win = Vec::new(); // output since the last dictionary reset
+    let mut dec: Option<LzmaDecoder> = None;
     let mut pos = 0;
     let mut props = 0u8;
-    let mut need_props = true;
 
     while pos < data.len() {
         let ctrl = data[pos];
@@ -1128,6 +1142,10 @@ fn lzma2_decode(data: &[u8], dict_size: u32) -> Option<Vec<u8>> {
         if ctrl == 0x00 {
             // End marker
             break;
+        }
+        if ctrl == 0x01 || ctrl >= 0xE0 {
+            // Dictionary reset
+            output.append(&mut win);
         }
 
         if ctrl < 0x80 {
@@ -1141,52 +1159,47 @@ fn lzma2_decode(data: &[u8], dict_size: u32) -> Option<Vec<u8>> {
             if pos + size > data.len() {
                 return None;
             }
-            output.extend_from_slice(&data[pos..pos + size]);
+            win.extend_from_slice(&data[pos..pos + size]);
             pos += size;
-            need_props = ctrl == 0x01;
         } else {
             // LZMA compressed chunk
             if pos + 4 > data.len() {
                 return None;
             }
 
-            let uncomp_size = (((data[pos] as usize) << 8) | (data[pos + 1] as usize)) + 1;
+            let uncomp_size = (((ctrl as usize & 0x1F) << 16)
+                | ((data[pos] as usize) << 8)
+                | (data[pos + 1] as usize))
+                + 1;
             pos += 2;
             let comp_size = (((data[pos] as usize) << 8) | (data[pos + 1] as usize)) + 1;
             pos += 2;
 
-            let reset_props = ctrl >= 0xC0;
-            if reset_props || need_props {
-                if pos >= data.len() {
-                    return None;
-                }
-                props = data[pos];
+            if ctrl >= 0xC0 {
+                // New properties
+                props = *data.get(pos)?;
                 pos += 1;
-                need_props = false;
+            }
+            if ctrl >= 0xA0 {
+                // State reset
+                dec = Some(LzmaDecoder::new(props, dict_size));
             }
 
             if pos + comp_size > data.len() {
                 return None;
             }
 
-            // Build LZMA header
-            let mut lzma_data = Vec::with_capacity(13 + comp_size);
-            lzma_data.push(props);
-            for i in 0..4 {
-                lzma_data.push((dict_size >> (i * 8)) as u8);
+            let mut rc = RangeDecoder::new(&data[pos..pos + comp_size])?;
+            let end = win.len() + uncomp_size;
+            lzma_decode(&mut rc, dec.as_mut()?, &mut win, end as u64)?;
+            if win.len() != end {
+                return None;
             }
-            let size = uncomp_size as u64;
-            for i in 0..8 {
-                lzma_data.push((size >> (i * 8)) as u8);
-            }
-            lzma_data.extend_from_slice(&data[pos..pos + comp_size]);
-
-            let decoded = lzma_decompress(&lzma_data, Some(uncomp_size as u64))?;
-            output.extend_from_slice(&decoded);
             pos += comp_size;
         }
     }
 
+    output.append(&mut win);
     Some(output)
 }
 
@@ -1214,12 +1227,10 @@ fn xz_compress(data: &[u8], check_type: u8, dict_size: u32) -> Vec<u8> {
 
     // LZMA2 properties: dictionary size
     // Dict size is encoded as: 2^(props/2 + 12) for even props, 3*2^((props-1)/2 + 11) for odd
-    let dict_bits = 32 - dict_size.leading_zeros();
-    let dict_prop = if dict_bits <= 12 {
-        0
-    } else {
-        ((dict_bits - 12) * 2) as u8
-    };
+    let mut dict_prop = 0u8;
+    while (2 | (dict_prop as u32 & 1)) << (dict_prop / 2 + 11) < dict_size {
+        dict_prop += 1;
+    }
     encode_vli(1, &mut block_header); // Properties size
     block_header.push(dict_prop);
 
@@ -1228,8 +1239,8 @@ fn xz_compress(data: &[u8], check_type: u8, dict_size: u32) -> Vec<u8> {
         block_header.push(0x00);
     }
 
-    // Set block header size: (actual_size / 4) - 1
-    block_header[0] = ((block_header.len() / 4) as u8) - 1;
+    // Block header size, CRC32 included: (size / 4) - 1
+    block_header[0] = (block_header.len() / 4) as u8;
 
     // Block header CRC
     let block_header_crc = crc32(&block_header);
@@ -1246,6 +1257,7 @@ fn xz_compress(data: &[u8], check_type: u8, dict_size: u32) -> Vec<u8> {
     }
 
     // Check value
+    let check_start = result.len();
     match check_type {
         XZ_CHECK_CRC32 => {
             let check = crc32(data);
@@ -1259,10 +1271,11 @@ fn xz_compress(data: &[u8], check_type: u8, dict_size: u32) -> Vec<u8> {
     }
 
     // Index
+    let unpadded = block_header.len() + 4 + lzma2_data.len() + result.len() - check_start;
     let index_start = result.len();
     result.push(0x00); // Index indicator
     encode_vli(1, &mut result); // Number of records
-    encode_vli((result.len() - comp_start) as u64, &mut result); // Unpadded size (approx)
+    encode_vli(unpadded as u64, &mut result); // Unpadded size
     encode_vli(data.len() as u64, &mut result); // Uncompressed size
 
     // Pad index to multiple of 4
@@ -1274,19 +1287,12 @@ fn xz_compress(data: &[u8], check_type: u8, dict_size: u32) -> Vec<u8> {
     let index_crc = crc32(&result[index_start..]);
     result.extend_from_slice(&index_crc.to_le_bytes());
 
-    // Stream footer
-    let footer_crc_data = [
-        ((result.len() - index_start) / 4 - 1) as u8,
-        (((result.len() - index_start) / 4 - 1) >> 8) as u8,
-        0x00,
-        check_type,
-    ];
-    let footer_crc = crc32(&footer_crc_data);
-    result.extend_from_slice(&footer_crc.to_le_bytes());
-    result.push(footer_crc_data[0]);
-    result.push(footer_crc_data[1]);
-    result.push(footer_crc_data[2]);
-    result.push(footer_crc_data[3]);
+    // Stream footer: CRC32, backward size (4 bytes), stream flags, magic
+    let mut footer = [0u8; 6];
+    footer[..4].copy_from_slice(&(((result.len() - index_start) / 4 - 1) as u32).to_le_bytes());
+    footer[5] = check_type;
+    result.extend_from_slice(&crc32(&footer).to_le_bytes());
+    result.extend_from_slice(&footer);
     result.extend_from_slice(&XZ_FOOTER_MAGIC);
 
     result
@@ -1331,8 +1337,8 @@ fn xz_decompress(data: &[u8]) -> Option<Vec<u8>> {
             break;
         }
 
-        // Block header size
-        let block_header_size = ((data[pos] as usize) + 1) * 4;
+        // Block header size, without its CRC32
+        let block_header_size = (data[pos] as usize) * 4;
         if pos + block_header_size + 4 > data.len() {
             return None;
         }
@@ -1479,19 +1485,32 @@ pub fn xz(argc: i32, argv: *const *const u8) -> i32 {
             None => break,
         };
 
-        if arg == b"-d" || arg == b"--decompress" {
+        if arg == b"--decompress" {
             decompress = true;
-        } else if arg == b"-k" || arg == b"--keep" {
+        } else if arg == b"--keep" {
             keep = true;
-        } else if arg == b"-c" || arg == b"--stdout" {
+        } else if arg == b"--stdout" {
             to_stdout = true;
-        } else if arg == b"-f" || arg == b"--force" {
+        } else if arg == b"--force" {
             force = true;
-        } else if arg == b"-h" || arg == b"--help" {
+        } else if arg == b"--help" {
             print_usage();
             return 0;
-        } else if arg.len() == 2 && arg[0] == b'-' && arg[1] >= b'0' && arg[1] <= b'9' {
-            level = arg[1] - b'0';
+        } else if arg.len() > 1 && arg[0] == b'-' && arg[1] != b'-' {
+            for &c in &arg[1..] {
+                match c {
+                    b'd' => decompress = true,
+                    b'k' => keep = true,
+                    b'c' => to_stdout = true,
+                    b'f' => force = true,
+                    b'h' => {
+                        print_usage();
+                        return 0;
+                    }
+                    b'0'..=b'9' => level = c - b'0',
+                    _ => {}
+                }
+            }
         } else if !arg.starts_with(b"-") {
             files.push(arg);
         }

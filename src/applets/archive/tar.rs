@@ -141,7 +141,7 @@ fn is_unsafe_path(name: &[u8]) -> bool {
 ///
 /// # Synopsis
 /// ```text
-/// tar [-cxtv] -f ARCHIVE [FILES...]
+/// tar [-cxtvzO] [-C DIR] -f ARCHIVE [FILES...]
 /// ```
 ///
 /// # Description
@@ -152,7 +152,10 @@ fn is_unsafe_path(name: &[u8]) -> bool {
 /// - `-x`: Extract archive
 /// - `-t`: List archive contents
 /// - `-v`: Verbose output
-/// - `-f FILE`: Archive file
+/// - `-f FILE`: Archive file (`-` is stdin/stdout)
+/// - `-C DIR`: Change to DIR first
+/// - `-O`: Extract files to stdout
+/// - `-z`: gzip (read: detected by itself)
 ///
 /// # Exit Status
 /// - 0: Success
@@ -162,7 +165,11 @@ pub fn tar(argc: i32, argv: *const *const u8) -> i32 {
     let mut extract = false;
     let mut list = false;
     let mut verbose = false;
+    let mut to_stdout = false;
+    #[cfg(feature = "gzip")]
+    let mut gzip = false;
     let mut archive_file: Option<&[u8]> = None;
+    let mut dir: Option<&[u8]> = None;
     let mut files: Vec<&[u8]> = Vec::new();
 
     let mut i = 1;
@@ -181,16 +188,19 @@ pub fn tar(argc: i32, argv: *const *const u8) -> i32 {
                         b'x' => extract = true,
                         b't' => list = true,
                         b'v' => verbose = true,
-                        b'f' => {
-                            // Next arg is the archive file
+                        b'O' => to_stdout = true,
+                        b'f' | b'C' => {
+                            // Next arg is the archive file or the directory
                             i += 1;
-                            if let Some(f) = unsafe { get_arg(argv, i) } {
-                                archive_file = Some(f);
+                            let v = unsafe { get_arg(argv, i) };
+                            if c == b'f' {
+                                archive_file = v;
+                            } else {
+                                dir = v;
                             }
                         }
-                        b'z' | b'j' | b'J' => {
-                            // Compression flags - we'll handle uncompressed only for now
-                        }
+                        #[cfg(feature = "gzip")]
+                        b'z' => gzip = true,
                         _ => {}
                     }
                 }
@@ -208,43 +218,90 @@ pub fn tar(argc: i32, argv: *const *const u8) -> i32 {
             return 1;
         }
     };
+    let stdio = archive == b"-";
+    // Verbose output (0: none) must not mix with an archive on stdout
+    let vfd = match (verbose, create && stdio) {
+        (false, _) => 0,
+        (true, true) => 2,
+        (true, false) => 1,
+    };
 
     if create {
-        tar_create(archive, &files, verbose)
-    } else if extract {
-        tar_extract(archive, &files, verbose)
-    } else if list {
-        tar_list(archive, verbose)
+        let fd = if stdio {
+            1
+        } else {
+            open_write_create(archive, 0o644)
+        };
+        if fd < 0 {
+            io::write_str(2, b"tar: cannot create archive\n");
+            return 1;
+        }
+        if !change_dir(dir) {
+            return 1;
+        }
+        let mut out = Vec::new();
+        let mut status = 0;
+        for &file in &files {
+            status |= tar_add_file(&mut out, file, vfd);
+        }
+        // Two empty blocks as end marker
+        out.resize(out.len() + 1024, 0);
+        #[cfg(feature = "gzip")]
+        if gzip {
+            out = super::gzip::gzip_bytes(&out);
+        }
+        io::write_all(fd, &out);
+        if !stdio {
+            io::close(fd);
+        }
+        status
+    } else if extract || list {
+        let fd = if stdio { 0 } else { open_read(archive) };
+        if fd < 0 {
+            io::write_str(2, b"tar: cannot open archive\n");
+            return 1;
+        }
+        #[allow(unused_mut)]
+        let mut data = io::read_all(fd);
+        if !stdio {
+            io::close(fd);
+        }
+        // Read gzip by its magic, with or without -z
+        #[cfg(feature = "gzip")]
+        if data.starts_with(&[0x1f, 0x8b]) {
+            match super::gzip::gunzip_bytes(&data) {
+                Some(d) => data = d,
+                None => return 1,
+            }
+        }
+        if !change_dir(dir) {
+            return 1;
+        }
+        if extract {
+            tar_extract(&data, &files, vfd, to_stdout)
+        } else {
+            tar_list(&data, verbose)
+        }
     } else {
         io::write_str(2, b"tar: specify -c, -x, or -t\n");
         1
     }
 }
 
-fn tar_create(archive: &[u8], files: &[&[u8]], verbose: bool) -> i32 {
-    let fd = open_write_create(archive, 0o644);
-    if fd < 0 {
-        io::write_str(2, b"tar: cannot create archive\n");
-        return 1;
-    }
-
-    for &file in files {
-        if tar_add_file(fd, file, verbose) != 0 {
-            io::close(fd);
-            return 1;
+/// -C DIR: change to DIR; true when there is none.
+fn change_dir(dir: Option<&[u8]>) -> bool {
+    match dir {
+        Some(d) if io::chdir(d) != 0 => {
+            io::write_str(2, b"tar: cannot change directory to ");
+            io::write_all(2, d);
+            io::write_str(2, b"\n");
+            false
         }
+        _ => true,
     }
-
-    // Write two empty blocks as end marker
-    let empty = [0u8; 512];
-    io::write_all(fd, &empty);
-    io::write_all(fd, &empty);
-
-    io::close(fd);
-    0
 }
 
-fn tar_add_file(fd: i32, path: &[u8], verbose: bool) -> i32 {
+fn tar_add_file(out: &mut Vec<u8>, path: &[u8], vfd: i32) -> i32 {
     // Get file info
     let mut stat_buf: libc::stat = unsafe { core::mem::zeroed() };
 
@@ -261,7 +318,7 @@ fn tar_add_file(fd: i32, path: &[u8], verbose: bool) -> i32 {
 
     if is_dir {
         // Add directory and recurse
-        tar_add_dir_entry(fd, path, &stat_buf, verbose);
+        tar_add_dir_entry(out, path, &stat_buf, vfd);
         // Recursively add directory contents
         let dir = io::opendir(path);
         if !dir.is_null() {
@@ -283,22 +340,22 @@ fn tar_add_file(fd: i32, path: &[u8], verbose: bool) -> i32 {
                 }
                 full_path.extend_from_slice(name);
 
-                tar_add_file(fd, &full_path, verbose);
+                tar_add_file(out, &full_path, vfd);
             }
             io::closedir(dir);
         }
     } else if is_link {
-        if tar_add_link_entry(fd, path, &stat_buf, verbose) != 0 {
+        if tar_add_link_entry(out, path, &stat_buf, vfd) != 0 {
             return 1;
         }
-    } else if tar_add_file_entry(fd, path, &stat_buf, verbose) != 0 {
+    } else if tar_add_file_entry(out, path, &stat_buf, vfd) != 0 {
         return 1;
     }
 
     0
 }
 
-fn tar_add_dir_entry(fd: i32, path: &[u8], stat: &libc::stat, verbose: bool) {
+fn tar_add_dir_entry(out: &mut Vec<u8>, path: &[u8], stat: &libc::stat, vfd: i32) {
     let mut header = TarHeader::new();
 
     // Name (with trailing slash for directories)
@@ -332,15 +389,15 @@ fn tar_add_dir_entry(fd: i32, path: &[u8], stat: &libc::stat, verbose: bool) {
 
     let header_bytes =
         unsafe { core::slice::from_raw_parts(&header as *const _ as *const u8, 512) };
-    io::write_all(fd, header_bytes);
+    out.extend_from_slice(header_bytes);
 
-    if verbose {
-        io::write_all(1, path);
-        io::write_str(1, b"/\n");
+    if vfd != 0 {
+        io::write_all(vfd, path);
+        io::write_str(vfd, b"/\n");
     }
 }
 
-fn tar_add_link_entry(fd: i32, path: &[u8], stat: &libc::stat, verbose: bool) -> i32 {
+fn tar_add_link_entry(out: &mut Vec<u8>, path: &[u8], stat: &libc::stat, vfd: i32) -> i32 {
     if path.len() >= io::PATH_MAX {
         io::write_str(2, b"tar: path too long, skipping ");
         io::write_all(2, path);
@@ -385,16 +442,16 @@ fn tar_add_link_entry(fd: i32, path: &[u8], stat: &libc::stat, verbose: bool) ->
 
     let header_bytes =
         unsafe { core::slice::from_raw_parts(&header as *const _ as *const u8, 512) };
-    io::write_all(fd, header_bytes);
+    out.extend_from_slice(header_bytes);
 
-    if verbose {
-        io::write_all(1, path);
-        io::write_str(1, b"\n");
+    if vfd != 0 {
+        io::write_all(vfd, path);
+        io::write_str(vfd, b"\n");
     }
     0
 }
 
-fn tar_add_file_entry(fd: i32, path: &[u8], stat: &libc::stat, verbose: bool) -> i32 {
+fn tar_add_file_entry(out: &mut Vec<u8>, path: &[u8], stat: &libc::stat, vfd: i32) -> i32 {
     if path.len() >= io::PATH_MAX {
         io::write_str(2, b"tar: path too long, skipping ");
         io::write_all(2, path);
@@ -433,61 +490,52 @@ fn tar_add_file_entry(fd: i32, path: &[u8], stat: &libc::stat, verbose: bool) ->
 
     let header_bytes =
         unsafe { core::slice::from_raw_parts(&header as *const _ as *const u8, 512) };
-    io::write_all(fd, header_bytes);
+    out.extend_from_slice(header_bytes);
 
-    // Write file content
+    // Write file content: exactly the size in the header, in whole blocks
+    let start = out.len();
     let file_fd = open_read(path);
     if file_fd >= 0 {
-        let mut buf = [0u8; 512];
-        let mut remaining = size;
-        while remaining > 0 {
-            let to_read = remaining.min(512) as usize;
-            let n = io::read(file_fd, &mut buf[..to_read]);
-            if n <= 0 {
-                break;
-            }
-            // Pad last block to 512 bytes
-            if (n as usize) < 512 {
-                for i in (n as usize)..512 {
-                    buf[i] = 0;
-                }
-            }
-            io::write_all(fd, &buf);
-            remaining -= n as u64;
-        }
+        out.extend_from_slice(&io::read_all(file_fd));
         io::close(file_fd);
     }
+    out.resize(start + size as usize, 0);
+    out.resize(start + (size as usize).next_multiple_of(512), 0);
 
-    if verbose {
-        io::write_all(1, path);
-        io::write_str(1, b"\n");
+    if vfd != 0 {
+        io::write_all(vfd, path);
+        io::write_str(vfd, b"\n");
     }
     0
 }
 
-fn tar_extract(archive: &[u8], files: &[&[u8]], verbose: bool) -> i32 {
-    let fd = open_read(archive);
-    if fd < 0 {
-        io::write_str(2, b"tar: cannot open archive\n");
-        return 1;
-    }
+/// The entries of a tar archive: (header, content).
+fn entries(data: &[u8]) -> impl Iterator<Item = (&TarHeader, &[u8])> {
+    let mut off = 0;
+    core::iter::from_fn(move || {
+        if off + 512 > data.len() {
+            return None;
+        }
+        // SAFETY: TarHeader is 512 bytes of u8 arrays (alignment 1)
+        let header = unsafe { &*(data[off..].as_ptr() as *const TarHeader) };
+        if header.is_empty() {
+            return None;
+        }
+        let size = header.get_size() as usize;
+        let start = off + 512;
+        off = start.saturating_add(size.next_multiple_of(512));
+        Some((
+            header,
+            &data[start..start.saturating_add(size).min(data.len())],
+        ))
+    })
+}
 
-    let mut header_buf = [0u8; 512];
+fn tar_extract(data: &[u8], files: &[&[u8]], vfd: i32, to_stdout: bool) -> i32 {
     let mut exit_code = 0;
 
-    loop {
-        if io::read(fd, &mut header_buf) != 512 {
-            break;
-        }
-
-        let header = unsafe { &*(header_buf.as_ptr() as *const TarHeader) };
-
-        if header.is_empty() {
-            break;
-        }
-
+    for (header, content) in entries(data) {
         let name = header.get_name();
-        let size = header.get_size();
         let mode = header.get_mode();
 
         // Check if this file matches the filter (if any)
@@ -501,68 +549,61 @@ fn tar_extract(archive: &[u8], files: &[&[u8]], verbose: bool) -> i32 {
             io::write_str(2, b"tar: skipping unsafe path\n");
             exit_code = 1;
         }
-        let do_extract = should_extract && !unsafe_path;
-
-        if do_extract {
-            match header.typeflag {
-                b'5' | b'\0' if name.ends_with(b"/") => {
-                    // Directory
-                    if name.len() >= io::PATH_MAX {
-                        io::write_str(2, b"tar: path too long, skipping\n");
-                        exit_code = 1;
-                    } else {
-                        io::mkdir(name, mode);
-                        if verbose {
-                            io::write_all(1, name);
-                            io::write_str(1, b"\n");
-                        }
-                    }
-                }
-                b'2' => {
-                    // Symlink
-                    let target = {
-                        let len = header.linkname.iter().position(|&c| c == 0).unwrap_or(100);
-                        &header.linkname[..len]
-                    };
-                    if name.len() >= io::PATH_MAX || target.len() >= io::PATH_MAX {
-                        io::write_str(2, b"tar: path too long, skipping\n");
-                        exit_code = 1;
-                    } else {
-                        io::symlink(target, name);
-                        if verbose {
-                            io::write_all(1, name);
-                            io::write_str(1, b"\n");
-                        }
-                    }
-                }
-                b'0' | b'\0'
-                    // Regular file
-                    if extract_file(name, fd, size, mode, verbose) != 0 => {
-                        exit_code = 1;
-                    }
-                _ => {
-                    // Skip unknown types
-                }
-            }
+        if !should_extract || unsafe_path {
+            continue;
         }
 
-        // Skip file content blocks (also needed when we rejected the entry
-        // above but it was a regular file, so the stream stays aligned).
-        if size > 0 && (header.typeflag == b'0' || header.typeflag == 0) {
-            let blocks = (size + 511) / 512;
-            if !do_extract {
-                for _ in 0..blocks {
-                    io::read(fd, &mut header_buf);
+        let regular = matches!(header.typeflag, b'0' | b'\0') && !name.ends_with(b"/");
+        if to_stdout {
+            // -O: the content of regular files only
+            if regular {
+                io::write_all(1, content);
+            }
+            continue;
+        }
+
+        match header.typeflag {
+            b'5' | b'\0' if name.ends_with(b"/") => {
+                // Directory
+                if name.len() >= io::PATH_MAX {
+                    io::write_str(2, b"tar: path too long, skipping\n");
+                    exit_code = 1;
+                } else {
+                    io::mkdir(name, mode);
+                    if vfd != 0 {
+                        io::write_all(vfd, name);
+                        io::write_str(vfd, b"\n");
+                    }
                 }
+            }
+            b'2' => {
+                // Symlink
+                let target = {
+                    let len = header.linkname.iter().position(|&c| c == 0).unwrap_or(100);
+                    &header.linkname[..len]
+                };
+                if name.len() >= io::PATH_MAX || target.len() >= io::PATH_MAX {
+                    io::write_str(2, b"tar: path too long, skipping\n");
+                    exit_code = 1;
+                } else {
+                    io::symlink(target, name);
+                    if vfd != 0 {
+                        io::write_all(vfd, name);
+                        io::write_str(vfd, b"\n");
+                    }
+                }
+            }
+            _ if regular => exit_code |= extract_file(name, content, mode, vfd),
+            _ => {
+                // Skip unknown types
             }
         }
     }
 
-    io::close(fd);
     exit_code
 }
 
-fn extract_file(name: &[u8], archive_fd: i32, size: u64, mode: u32, verbose: bool) -> i32 {
+fn extract_file(name: &[u8], content: &[u8], mode: u32, vfd: i32) -> i32 {
     // Create parent directories if needed
     let parents_ok = create_parent_dirs(name);
 
@@ -580,57 +621,22 @@ fn extract_file(name: &[u8], archive_fd: i32, size: u64, mode: u32, verbose: boo
         }
         io::write_all(2, name);
         io::write_str(2, b"\n");
-        // Still need to skip the blocks
-        let blocks = (size + 511) / 512;
-        let mut skip_buf = [0u8; 512];
-        for _ in 0..blocks {
-            io::read(archive_fd, &mut skip_buf);
-        }
         return 1;
     }
 
-    let mut remaining = size;
-    let mut buf = [0u8; 512];
-    while remaining > 0 {
-        if io::read(archive_fd, &mut buf) != 512 {
-            break;
-        }
-        let to_write = remaining.min(512) as usize;
-        io::write_all(fd, &buf[..to_write]);
-        remaining -= to_write as u64;
-    }
-
+    io::write_all(fd, content);
     io::close(fd);
 
-    if verbose {
-        io::write_all(1, name);
-        io::write_str(1, b"\n");
+    if vfd != 0 {
+        io::write_all(vfd, name);
+        io::write_str(vfd, b"\n");
     }
     0
 }
 
-fn tar_list(archive: &[u8], verbose: bool) -> i32 {
-    let fd = open_read(archive);
-    if fd < 0 {
-        io::write_str(2, b"tar: cannot open archive\n");
-        return 1;
-    }
-
-    let mut header_buf = [0u8; 512];
-
-    loop {
-        if io::read(fd, &mut header_buf) != 512 {
-            break;
-        }
-
-        let header = unsafe { &*(header_buf.as_ptr() as *const TarHeader) };
-
-        if header.is_empty() {
-            break;
-        }
-
+fn tar_list(data: &[u8], verbose: bool) -> i32 {
+    for (header, _) in entries(data) {
         let name = header.get_name();
-        let size = header.get_size();
 
         if verbose {
             // Show mode, size, name
@@ -643,25 +649,15 @@ fn tar_list(archive: &[u8], verbose: bool) -> i32 {
             io::write_all(1, &[type_char]);
             io::write_all(1, &mode_string(mode));
             io::write_str(1, b" ");
-            io::write_num(1, size);
+            io::write_num(1, header.get_size());
             io::write_str(1, b" ");
         }
         io::write_all(1, name);
         io::write_str(1, b"\n");
-
-        // Skip file content blocks
-        if size > 0 && (header.typeflag == b'0' || header.typeflag == 0) {
-            let blocks = (size + 511) / 512;
-            for _ in 0..blocks {
-                io::read(fd, &mut header_buf);
-            }
-        }
     }
 
-    io::close(fd);
     0
 }
-
 #[cfg(test)]
 mod tests {
     extern crate std;
