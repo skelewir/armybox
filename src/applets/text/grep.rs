@@ -65,7 +65,7 @@ fn to_lower(c: u8) -> u8 {
 
 #[inline]
 fn is_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
 }
 
 fn slice_eq_ci(a: &[u8], b: &[u8], ic: bool) -> bool {
@@ -356,13 +356,16 @@ struct Matcher {
     pre: Option<Finder>,
     /// A hit of `pre` is already a match (a lone fixed string).
     confirmed: bool,
+    /// Without a literal: one regex that can search many lines at once.
+    line_re: bool,
 }
 
 impl Matcher {
-    fn matches(&self, line: &[u8], opts: &Opts) -> bool {
+    /// `has_literal`: the prefilter already found its literal in the line.
+    fn matches(&self, line: &[u8], opts: &Opts, has_literal: bool) -> bool {
         match &self.compiled {
             Compiled::Regex(progs) => {
-                if self.pre.as_ref().is_some_and(|f| f.find(line, 0).is_none()) {
+                if !has_literal && self.pre.as_ref().is_some_and(|f| f.find(line, 0).is_none()) {
                     return false;
                 }
                 progs
@@ -534,24 +537,40 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
     // matching line contains.
     let lits: Vec<_> = patterns.iter().map(|p| literal(p, opts.ere)).collect();
     let icase = opts.ignore_case;
-    let compiled = if opts.fixed {
+    // The literal search folds ASCII only: -i with other characters goes
+    // to the regex engine, which folds Unicode.
+    let uni_icase = icase && patterns.iter().any(|p| !p.is_ascii());
+    let compiled = if opts.fixed && !uni_icase {
         Compiled::Fixed(
             patterns
                 .into_iter()
                 .map(|p| Finder::new(p, icase))
                 .collect(),
         )
-    } else if lits.iter().all(|l| l.1) {
+    } else if !uni_icase && lits.iter().all(|l| l.1) {
         let pats = lits.iter().map(|l| l.0.clone().unwrap_or_default());
         Compiled::Fixed(pats.map(|p| Finder::new(p, icase)).collect())
     } else {
         let mut progs = Vec::with_capacity(patterns.len());
         let syntax = Syntax {
-            ere: opts.ere,
+            ere: opts.ere && !opts.fixed,
             icase: opts.ignore_case,
             translate_escapes: false,
         };
         for p in &patterns {
+            // -F: escape the BRE special characters.
+            let esc: Vec<u8>;
+            let p = if opts.fixed {
+                esc = p
+                    .iter()
+                    .flat_map(|&c| [(b"\\.[*^$".contains(&c), b'\\'), (true, c)])
+                    .filter(|e| e.0)
+                    .map(|e| e.1)
+                    .collect();
+                &esc
+            } else {
+                p
+            };
             match Regex::compile(p, syntax) {
                 Ok(prog) => progs.push(prog),
                 Err(_) => {
@@ -563,17 +582,24 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
         Compiled::Regex(progs)
     };
     let pre = match (&compiled, lits.as_slice()) {
+        _ if uni_icase => None,
         (Compiled::Fixed(f), _) if f.len() == 1 && !f[0].needle.is_empty() => {
             Some(Finder::new(f[0].needle.clone(), icase))
         }
-        (Compiled::Regex(_), [(Some(l), _)]) => Some(Finder::new(l.clone(), icase)),
+        // A one-byte literal is in too many lines to help.
+        (Compiled::Regex(_), [(Some(l), _)]) if l.len() > 1 => Some(Finder::new(l.clone(), icase)),
         _ => None,
     };
     let confirmed = matches!(&compiled, Compiled::Fixed(_)) && !opts.word && !opts.whole_line;
+    let line_re = pre.is_none()
+        && !opts.word
+        && !opts.whole_line
+        && matches!(&compiled, Compiled::Regex(p) if p.len() == 1);
     let compiled = Matcher {
         compiled,
         pre,
         confirmed,
+        line_re,
     };
 
     let files = operands;
@@ -683,15 +709,16 @@ fn search(
     let mut pos = 0;
     while pos < data.len() {
         // Without -v, go straight to the next line that holds the literal.
-        let pre = m.pre.as_ref().filter(|_| !opts.invert);
-        let start = match pre {
-            Some(f) => {
-                let Some(s) = f.find(data, pos) else {
-                    if opts.line_numbers {
-                        st.line_no += count_nl(&data[pos..]);
-                    }
-                    break;
-                };
+        // Without -v, go straight to the next line that may match: by its
+        // literal, or by running the regex over many lines.
+        let seek = match (&m.pre, &m.compiled) {
+            _ if opts.invert => None,
+            (Some(f), _) => Some(f.find(data, pos).map(|s| (s, m.confirmed))),
+            (None, Compiled::Regex(p)) if m.line_re => Some(p[0].find_line(data, pos)),
+            _ => None,
+        };
+        let (start, found, sure) = match seek {
+            Some(Some((s, sure))) => {
                 let skip = &data[pos..s];
                 let ls = skip
                     .iter()
@@ -700,16 +727,22 @@ fn search(
                 if opts.line_numbers {
                     st.line_no += count_nl(&data[pos..ls]);
                 }
-                ls
+                (ls, true, sure)
             }
-            None => pos,
+            Some(None) => {
+                if opts.line_numbers {
+                    st.line_no += count_nl(&data[pos..]);
+                }
+                break;
+            }
+            None => (pos, false, false),
         };
         let end = line_end(data, start);
         let line = &data[start..end];
         st.line_no += 1;
         pos = end + 1;
 
-        let hit = (pre.is_some() && m.confirmed) || m.matches(line, opts);
+        let hit = sure || m.matches(line, opts, found && m.pre.is_some());
         if hit == opts.invert {
             continue;
         }

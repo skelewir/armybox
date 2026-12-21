@@ -20,6 +20,12 @@
 //! per-input-position dedup set: each program counter is added to the thread
 //! list at most once per position, so nullable stars terminate.
 //!
+//! Patterns are UTF-8: `.` and bracket expressions match whole characters
+//! (compiled to UTF-8 byte sequences), and `-i` folds the case of ASCII,
+//! Latin, Greek, Cyrillic and Armenian letters. grep's yes/no match runs on
+//! a lazy DFA built from the same program (see `dfa_match`, `find_line`);
+//! sed's captures and grep `-w` use the Pike VM.
+//!
 //! Hardening (all covered by the grep/sed test suites):
 //!   * `{n,m}` counts are capped at [`RE_DUP_MAX`] with a compile *error* (never
 //!     a panic) on overflow or inverted bounds, and a [`MAX_PROG_LEN`] backstop
@@ -27,8 +33,10 @@
 //!   * A parser nesting cap ([`MAX_NEST`]) bounds group depth.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 // ---------------------------------------------------------------------------
 // Resource limits
@@ -98,9 +106,14 @@ impl Captures {
 #[derive(Clone)]
 enum Ast {
     Empty,
-    Lit(u8),
+    /// One Unicode character (code point).
+    Lit(u32),
+    /// A byte that is not valid UTF-8 in the pattern.
+    Byte(u8),
+    /// Any character except newline.
     Any,
-    Class([u8; 32], bool), // membership bitmap, negate flag
+    /// Code point ranges, raw (invalid UTF-8) bytes, negate flag.
+    Class(Vec<(u32, u32)>, Vec<u8>, bool),
     Start,
     End,
     Concat(Vec<Ast>),
@@ -232,26 +245,41 @@ impl<'a> Parser<'a> {
         }
         if c == b'\\' {
             if self.pos + 1 < b.len() {
-                let nx = b[self.pos + 1];
-                self.pos += 2;
-                let ch = if self.translate {
-                    match nx {
-                        b'n' => b'\n',
-                        b't' => b'\t',
-                        b'r' => b'\r',
-                        _ => nx,
+                self.pos += 1;
+                if self.translate {
+                    let ch = match b[self.pos] {
+                        b'n' => Some(b'\n'),
+                        b't' => Some(b'\t'),
+                        b'r' => Some(b'\r'),
+                        _ => None,
+                    };
+                    if let Some(ch) = ch {
+                        self.pos += 1;
+                        return Ok(Ast::Lit(ch as u32));
                     }
-                } else {
-                    nx
-                };
-                return Ok(Ast::Lit(ch));
+                }
+                return Ok(self.char_atom());
             }
             // Trailing backslash: literal backslash.
             self.pos += 1;
-            return Ok(Ast::Lit(b'\\'));
+            return Ok(Ast::Lit(b'\\' as u32));
         }
-        self.pos += 1;
-        Ok(Ast::Lit(c))
+        Ok(self.char_atom())
+    }
+
+    /// The character at the cursor: a code point, or a raw byte when the
+    /// pattern is not valid UTF-8 there.
+    fn char_atom(&mut self) -> Ast {
+        match decode(self.b, self.pos) {
+            Some((cp, n)) => {
+                self.pos += n;
+                Ast::Lit(cp)
+            }
+            None => {
+                self.pos += 1;
+                Ast::Byte(self.b[self.pos - 1])
+            }
+        }
     }
 
     fn quant(&mut self, mut a: Ast) -> Result<Ast, ()> {
@@ -380,8 +408,8 @@ impl<'a> Parser<'a> {
             negate = true;
             self.pos += 1;
         }
-        let mut bm = [0u8; 32];
-        let set = |bm: &mut [u8; 32], c: u8| bm[(c >> 3) as usize] |= 1u8 << (c & 7);
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut raw: Vec<u8> = Vec::new();
 
         let mut first = true;
         loop {
@@ -393,110 +421,381 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 break;
             }
+            first = false;
 
-            // [:class:] character class.
-            if c == b'[' && self.pos + 1 < self.b.len() && self.b[self.pos + 1] == b':' {
-                let mut k = self.pos + 2;
-                let start = k;
-                while k + 1 < self.b.len() && !(self.b[k] == b':' && self.b[k + 1] == b']') {
-                    k += 1;
-                }
-                if k + 1 >= self.b.len() {
-                    return Err(());
-                }
-                let name = &self.b[start..k];
-                add_named_class(&mut bm, name)?;
-                self.pos = k + 2;
-                first = false;
-                continue;
-            }
-
-            // Collating [.x.] / equivalence [=x=]: take the enclosed byte literally.
-            if c == b'['
-                && self.pos + 1 < self.b.len()
-                && (self.b[self.pos + 1] == b'.' || self.b[self.pos + 1] == b'=')
-            {
+            // [:class:], [.x.] and [=x=].
+            if c == b'[' && matches!(self.b.get(self.pos + 1), Some(b':' | b'.' | b'=')) {
                 let delim = self.b[self.pos + 1];
-                let mut k = self.pos + 2;
-                let start = k;
+                let start = self.pos + 2;
+                let mut k = start;
                 while k + 1 < self.b.len() && !(self.b[k] == delim && self.b[k + 1] == b']') {
                     k += 1;
                 }
                 if k + 1 >= self.b.len() {
                     return Err(());
                 }
-                for &byte in &self.b[start..k] {
-                    set(&mut bm, byte);
+                let inner = &self.b[start..k];
+                if delim == b':' {
+                    named_class(&mut ranges, inner)?;
+                } else {
+                    // Collating / equivalence: take the enclosed characters.
+                    let mut p = 0;
+                    while p < inner.len() {
+                        match decode(inner, p) {
+                            Some((cp, n)) => {
+                                ranges.push((cp, cp));
+                                p += n;
+                            }
+                            None => {
+                                raw.push(inner[p]);
+                                p += 1;
+                            }
+                        }
+                    }
                 }
                 self.pos = k + 2;
-                first = false;
                 continue;
             }
 
+            let lo = self.class_char();
             // Range a-z (only when '-' is not the last char before ']').
-            if self.pos + 2 < self.b.len()
-                && self.b[self.pos + 1] == b'-'
-                && self.b[self.pos + 2] != b']'
+            if self.b.get(self.pos) == Some(&b'-')
+                && !matches!(self.b.get(self.pos + 1), Some(b']') | None)
             {
-                let lo = c;
-                let hi = self.b[self.pos + 2];
-                if lo <= hi {
-                    let mut x = lo;
-                    loop {
-                        set(&mut bm, x);
-                        if x == hi {
-                            break;
+                self.pos += 1;
+                let hi = self.class_char();
+                match (lo, hi) {
+                    (Ok(l), Ok(h)) if l <= h => ranges.push((l, h)),
+                    // Invalid range: take the three characters literally.
+                    _ => {
+                        for e in [lo, Ok(b'-' as u32), hi] {
+                            match e {
+                                Ok(cp) => ranges.push((cp, cp)),
+                                Err(b) => raw.push(b),
+                            }
                         }
-                        x += 1;
                     }
-                } else {
-                    // Invalid range: treat literally.
-                    set(&mut bm, lo);
-                    set(&mut bm, b'-');
-                    set(&mut bm, hi);
                 }
-                self.pos += 3;
-                first = false;
                 continue;
             }
-
-            set(&mut bm, c);
-            self.pos += 1;
-            first = false;
+            match lo {
+                Ok(cp) => ranges.push((cp, cp)),
+                Err(b) => raw.push(b),
+            }
         }
-        Ok(Ast::Class(bm, negate))
+        Ok(Ast::Class(ranges, raw, negate))
+    }
+
+    /// One bracket-expression character: Ok(code point) or Err(raw byte).
+    fn class_char(&mut self) -> Result<u32, u8> {
+        match decode(self.b, self.pos) {
+            Some((cp, n)) => {
+                self.pos += n;
+                Ok(cp)
+            }
+            None => {
+                self.pos += 1;
+                Err(self.b[self.pos - 1])
+            }
+        }
     }
 }
 
-fn add_named_class(bm: &mut [u8; 32], name: &[u8]) -> Result<(), ()> {
-    // Validate the class name once.
-    match name {
-        b"alpha" | b"digit" | b"alnum" | b"upper" | b"lower" | b"space" | b"blank" | b"punct"
-        | b"cntrl" | b"graph" | b"print" | b"xdigit" => {}
-        _ => return Err(()),
+// ---------------------------------------------------------------------------
+// Unicode: UTF-8, case folding, named classes
+// ---------------------------------------------------------------------------
+
+/// The UTF-8 character at `b[p..]`: (code point, length), or None when the
+/// bytes there are not valid UTF-8.
+fn decode(b: &[u8], p: usize) -> Option<(u32, usize)> {
+    let c0 = *b.get(p)? as u32;
+    let (n, min, mut cp) = match c0 {
+        0..=0x7F => return Some((c0, 1)),
+        0xC2..=0xDF => (2, 0x80, c0 & 0x1F),
+        0xE0..=0xEF => (3, 0x800, c0 & 0x0F),
+        0xF0..=0xF4 => (4, 0x10000, c0 & 0x07),
+        _ => return None,
+    };
+    for i in 1..n {
+        let c = *b.get(p + i)?;
+        if c & 0xC0 != 0x80 {
+            return None;
+        }
+        cp = (cp << 6) | (c & 0x3F) as u32;
     }
-    for v in 0u16..256 {
-        let c = v as u8;
-        let member = match name {
-            b"alpha" => c.is_ascii_alphabetic(),
-            b"digit" => c.is_ascii_digit(),
-            b"alnum" => c.is_ascii_alphanumeric(),
-            b"upper" => c.is_ascii_uppercase(),
-            b"lower" => c.is_ascii_lowercase(),
-            b"space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
-            b"blank" => c == b' ' || c == b'\t',
-            b"punct" => c.is_ascii_punctuation(),
-            b"cntrl" => c.is_ascii_control(),
-            b"graph" => c.is_ascii_graphic(),
-            b"print" => c.is_ascii_graphic() || c == b' ',
-            b"xdigit" => c.is_ascii_hexdigit(),
-            _ => false,
-        };
-        if member {
-            bm[(c >> 3) as usize] |= 1u8 << (c & 7);
+    if cp < min || cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
+        return None;
+    }
+    Some((cp, n))
+}
+
+fn encode(cp: u32, out: &mut [u8; 4]) -> usize {
+    match cp {
+        0..=0x7F => {
+            out[0] = cp as u8;
+            1
+        }
+        0x80..=0x7FF => {
+            out[0] = 0xC0 | (cp >> 6) as u8;
+            out[1] = 0x80 | (cp & 0x3F) as u8;
+            2
+        }
+        0x800..=0xFFFF => {
+            out[0] = 0xE0 | (cp >> 12) as u8;
+            out[1] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+            out[2] = 0x80 | (cp & 0x3F) as u8;
+            3
+        }
+        _ => {
+            out[0] = 0xF0 | (cp >> 18) as u8;
+            out[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+            out[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+            out[3] = 0x80 | (cp & 0x3F) as u8;
+            4
         }
     }
+}
+
+/// The other case of a character (simple case folding), or the character
+/// itself. Covers ASCII, Latin-1, Latin Extended-A and Additional, Greek,
+/// Cyrillic and Armenian.
+fn fold(c: u32) -> u32 {
+    let pair = |c: u32, upper_odd: bool| {
+        if (c & 1 == 1) == upper_odd {
+            c + 1
+        } else {
+            c - 1
+        }
+    };
+    match c {
+        0x41..=0x5A | 0xC0..=0xD6 | 0xD8..=0xDE => c + 32,
+        0x61..=0x7A | 0xE0..=0xF6 | 0xF8..=0xFE => c - 32,
+        0xFF => 0x178,
+        0x178 => 0xFF,
+        0x100..=0x12F | 0x132..=0x137 | 0x14A..=0x177 => pair(c, false),
+        0x139..=0x148 | 0x179..=0x17E => pair(c, true),
+        0x386 => 0x3AC,
+        0x3AC => 0x386,
+        0x388..=0x38A => c + 37,
+        0x3AD..=0x3AF => c - 37,
+        0x38C => 0x3CC,
+        0x3CC => 0x38C,
+        0x38E | 0x38F => c + 63,
+        0x3CD | 0x3CE => c - 63,
+        0x391..=0x3A1 | 0x3A3..=0x3AB => c + 32,
+        0x3B1..=0x3C1 | 0x3C3..=0x3CB => c - 32,
+        0x400..=0x40F => c + 80,
+        0x450..=0x45F => c - 80,
+        0x410..=0x42F => c + 32,
+        0x430..=0x44F => c - 32,
+        0x460..=0x481 | 0x48A..=0x4BF | 0x4D0..=0x52F => pair(c, false),
+        0x4C0 => 0x4CF,
+        0x4CF => 0x4C0,
+        0x4C1..=0x4CE => pair(c, true),
+        0x531..=0x556 => c + 48,
+        0x561..=0x586 => c - 48,
+        0x1E00..=0x1E95 | 0x1EA0..=0x1EFF => pair(c, false),
+        _ => c,
+    }
+}
+
+/// All characters that have another case lie below this.
+const FOLD_END: u32 = 0x1F00;
+
+fn is_upper(c: u32) -> bool {
+    let f = fold(c);
+    // The upper case has the lower code point, except for Ÿ and ÿ.
+    f != c && ((c < f) != (c == 0x178 || c == 0xFF))
+}
+
+fn is_lower(c: u32) -> bool {
+    fold(c) != c && !is_upper(c)
+}
+
+/// Push the ranges of character class `name` (ASCII exactly; common
+/// non-ASCII characters approximately).
+fn named_class(out: &mut Vec<(u32, u32)>, name: &[u8]) -> Result<(), ()> {
+    let ascii: fn(u8) -> bool = match name {
+        b"alpha" => |c| c.is_ascii_alphabetic(),
+        b"digit" => |c| c.is_ascii_digit(),
+        b"alnum" => |c| c.is_ascii_alphanumeric(),
+        b"upper" => |c| c.is_ascii_uppercase(),
+        b"lower" => |c| c.is_ascii_lowercase(),
+        b"space" => |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
+        b"blank" => |c| c == b' ' || c == b'\t',
+        b"punct" => |c| c.is_ascii_punctuation(),
+        b"cntrl" => |c| c.is_ascii_control(),
+        b"graph" => |c| c.is_ascii_graphic(),
+        b"print" => |c| c.is_ascii_graphic() || c == b' ',
+        b"xdigit" => |c| c.is_ascii_hexdigit(),
+        _ => return Err(()),
+    };
+    for c in 0..128u8 {
+        if ascii(c) {
+            out.push((c as u32, c as u32));
+        }
+    }
+    const SPACE: &[(u32, u32)] = &[
+        (0x85, 0x85),
+        (0xA0, 0xA0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200A),
+        (0x2028, 0x2029),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+    ];
+    const PUNCT: &[(u32, u32)] = &[
+        (0xA1, 0xA9),
+        (0xAB, 0xB4),
+        (0xB6, 0xB9),
+        (0xBB, 0xBF),
+        (0xD7, 0xD7),
+        (0xF7, 0xF7),
+        (0x2010, 0x2027),
+        (0x2030, 0x205E),
+        (0x3001, 0x3003),
+        (0x3008, 0x3011),
+    ];
+    const LETTER: &[(u32, u32)] = &[
+        (0xAA, 0xAA),
+        (0xB5, 0xB5),
+        (0xBA, 0xBA),
+        (0xC0, 0xD6),
+        (0xD8, 0xF6),
+        (0xF8, 0x2BF),
+        (0x370, 0x3FF),
+        (0x400, 0x52F),
+        (0x531, 0x587),
+        (0x5D0, 0x5EA),
+        (0x620, 0x64A),
+        (0x1E00, 0x1FFF),
+        (0x3040, 0x30FF),
+        (0x4E00, 0x9FFF),
+        (0xAC00, 0xD7A3),
+    ];
+    let mut cased = |pred: fn(u32) -> bool| {
+        for c in 0x80..FOLD_END {
+            if pred(c) {
+                out.push((c, c));
+            }
+        }
+    };
+    match name {
+        b"alpha" | b"alnum" => out.extend_from_slice(LETTER),
+        b"upper" => cased(is_upper),
+        b"lower" => cased(is_lower),
+        b"space" => out.extend_from_slice(SPACE),
+        b"blank" => out.extend_from_slice(&SPACE[2..]),
+        b"punct" => out.extend_from_slice(PUNCT),
+        b"cntrl" => out.push((0x80, 0x9F)),
+        b"graph" | b"print" => {
+            // Everything from U+00A1 except the space characters.
+            let mut lo = 0xA1;
+            for &(a, b) in &SPACE[2..] {
+                out.push((lo, a - 1));
+                lo = b + 1;
+            }
+            out.push((lo, 0x10FFFF));
+        }
+        _ => {}
+    }
     Ok(())
+}
+
+/// Sort and merge ranges.
+fn normalize(r: &mut Vec<(u32, u32)>) {
+    r.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(r.len());
+    for &(a, b) in r.iter() {
+        match out.last_mut() {
+            Some(l) if a <= l.1.saturating_add(1) => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    *r = out;
+}
+
+/// The byte sequences (one byte range per position) that encode exactly
+/// the code points in `lo..=hi` in UTF-8. Same method as RE2 and Rust's
+/// regex: split the range until each part has one encoded length and
+/// each byte position covers a full range of continuation bytes.
+fn utf8_seqs(lo: u32, hi: u32, out: &mut Vec<Vec<(u8, u8)>>) {
+    if lo > hi {
+        return;
+    }
+    // Surrogates are not characters.
+    if lo <= 0xDFFF && hi >= 0xD800 {
+        if lo < 0xD800 {
+            utf8_seqs(lo, 0xD7FF, out);
+        }
+        if hi > 0xDFFF {
+            utf8_seqs(0xE000, hi, out);
+        }
+        return;
+    }
+    for max in [0x7F, 0x7FF, 0xFFFF] {
+        if lo <= max && max < hi {
+            utf8_seqs(lo, max, out);
+            utf8_seqs(max + 1, hi, out);
+            return;
+        }
+    }
+    for i in 1..4 {
+        let m = (1u32 << (6 * i)) - 1;
+        if lo & !m != hi & !m {
+            if lo & m != 0 {
+                utf8_seqs(lo, lo | m, out);
+                utf8_seqs((lo | m) + 1, hi, out);
+                return;
+            }
+            if hi & m != m {
+                utf8_seqs(lo, (hi & !m) - 1, out);
+                utf8_seqs(hi & !m, hi, out);
+                return;
+            }
+        }
+    }
+    let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+    let n = encode(lo, &mut a);
+    encode(hi, &mut b);
+    out.push((0..n).map(|i| (a[i], b[i])).collect());
+}
+
+/// The byte sequences of a class, after case folding and negation.
+fn class_seqs(ranges: &[(u32, u32)], raw: &[u8], neg: bool, icase: bool) -> Vec<Vec<(u8, u8)>> {
+    let mut r = ranges.to_vec();
+    if icase {
+        for c in 0..FOLD_END {
+            let f = fold(c);
+            if f != c && ranges.iter().any(|&(a, b)| a <= c && c <= b) {
+                r.push((f, f));
+            }
+        }
+    }
+    normalize(&mut r);
+    if neg {
+        // Everything else except newline; invalid bytes never match.
+        let mut lo = 0;
+        let mut inv = Vec::new();
+        for &(a, b) in r.iter().chain(&[(b'\n' as u32, b'\n' as u32)]) {
+            if a > lo {
+                inv.push((lo, a - 1));
+            }
+            lo = lo.max(b + 1);
+        }
+        inv.push((lo, 0x10FFFF));
+        r = inv;
+        normalize(&mut r);
+    }
+    let mut seqs = Vec::new();
+    for &(a, b) in &r {
+        utf8_seqs(a, b, &mut seqs);
+    }
+    if !neg {
+        seqs.extend(raw.iter().map(|&b| vec![(b, b)]));
+    }
+    seqs
 }
 
 // ---------------------------------------------------------------------------
@@ -505,9 +804,8 @@ fn add_named_class(bm: &mut [u8; 32], name: &[u8]) -> Result<(), ()> {
 
 #[derive(Clone)]
 enum Inst {
-    Char(u8),
-    Any,
-    Class([u8; 32], bool),
+    /// Consume one byte in lo..=hi.
+    Range(u8, u8),
     Save(usize),
     Jmp(usize),
     Split(usize, usize),
@@ -516,7 +814,35 @@ enum Inst {
     Match,
 }
 
-fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
+/// Emit alternatives of byte sequences.
+fn emit_seqs(seqs: &[Vec<(u8, u8)>], prog: &mut Vec<Inst>) {
+    if seqs.is_empty() {
+        prog.push(Inst::Range(1, 0)); // matches nothing
+        return;
+    }
+    let mut jmps: Vec<usize> = Vec::new();
+    for (i, s) in seqs.iter().enumerate() {
+        let last = i + 1 == seqs.len();
+        let sp = prog.len();
+        if !last {
+            prog.push(Inst::Split(0, 0));
+        }
+        for &(lo, hi) in s {
+            prog.push(Inst::Range(lo, hi));
+        }
+        if !last {
+            jmps.push(prog.len());
+            prog.push(Inst::Jmp(0));
+            prog[sp] = Inst::Split(sp + 1, prog.len());
+        }
+    }
+    let end = prog.len();
+    for jp in jmps {
+        prog[jp] = Inst::Jmp(end);
+    }
+}
+
+fn emit(ast: &Ast, prog: &mut Vec<Inst>, icase: bool) {
     // Stop growing the program once the cap is exceeded; `compile` turns the
     // oversize program into a compile error.
     if prog.len() > MAX_PROG_LEN {
@@ -524,19 +850,34 @@ fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
     }
     match ast {
         Ast::Empty => {}
-        Ast::Lit(c) => prog.push(Inst::Char(*c)),
-        Ast::Any => prog.push(Inst::Any),
-        Ast::Class(bm, neg) => prog.push(Inst::Class(*bm, *neg)),
+        Ast::Lit(c) => {
+            let f = if icase { fold(*c) } else { *c };
+            let mut b = [0u8; 4];
+            let mut seq = |c: u32| {
+                let n = encode(c, &mut b);
+                b[..n].iter().map(|&x| (x, x)).collect::<Vec<_>>()
+            };
+            if f == *c {
+                let s = seq(*c);
+                emit_seqs(&[s], prog);
+            } else {
+                let s = [seq(*c), seq(f)];
+                emit_seqs(&s, prog);
+            }
+        }
+        Ast::Byte(b) => prog.push(Inst::Range(*b, *b)),
+        Ast::Any => emit_seqs(&class_seqs(&[], &[], true, false), prog),
+        Ast::Class(r, raw, neg) => emit_seqs(&class_seqs(r, raw, *neg, icase), prog),
         Ast::Start => prog.push(Inst::Start),
         Ast::End => prog.push(Inst::End),
         Ast::Concat(v) => {
             for a in v {
-                emit(a, prog);
+                emit(a, prog, icase);
             }
         }
         Ast::Group(n, inner) => {
             prog.push(Inst::Save(2 * n));
-            emit(inner, prog);
+            emit(inner, prog, icase);
             prog.push(Inst::Save(2 * n + 1));
         }
         Ast::Alt(v) => {
@@ -546,14 +887,14 @@ fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
                     let sp = prog.len();
                     prog.push(Inst::Split(0, 0));
                     let astart = prog.len();
-                    emit(a, prog);
+                    emit(a, prog, icase);
                     let jp = prog.len();
                     prog.push(Inst::Jmp(0));
                     jmps.push(jp);
                     let next = prog.len();
                     prog[sp] = Inst::Split(astart, next);
                 } else {
-                    emit(a, prog);
+                    emit(a, prog, icase);
                 }
             }
             let end = prog.len();
@@ -565,14 +906,14 @@ fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
             let sp = prog.len();
             prog.push(Inst::Split(0, 0));
             let body = prog.len();
-            emit(inner, prog);
+            emit(inner, prog, icase);
             prog.push(Inst::Jmp(sp));
             let out = prog.len();
             prog[sp] = Inst::Split(body, out);
         }
         Ast::Plus(inner) => {
             let body = prog.len();
-            emit(inner, prog);
+            emit(inner, prog, icase);
             let sp = prog.len();
             prog.push(Inst::Split(0, 0));
             prog[sp] = Inst::Split(body, prog.len());
@@ -581,19 +922,19 @@ fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
             let sp = prog.len();
             prog.push(Inst::Split(0, 0));
             let body = prog.len();
-            emit(inner, prog);
+            emit(inner, prog, icase);
             let out = prog.len();
             prog[sp] = Inst::Split(body, out);
         }
         Ast::Repeat(inner, mn, mx) => {
             for _ in 0..*mn {
-                emit(inner, prog);
+                emit(inner, prog, icase);
             }
             match mx {
-                None => emit(&Ast::Star(inner.clone()), prog),
+                None => emit(&Ast::Star(inner.clone()), prog, icase),
                 Some(m) => {
                     for _ in *mn..*m {
-                        emit(&Ast::Quest(inner.clone()), prog);
+                        emit(&Ast::Quest(inner.clone()), prog, icase);
                     }
                 }
             }
@@ -601,34 +942,11 @@ fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
     }
 }
 
-#[inline]
-fn other_case(x: u8) -> u8 {
-    if x.is_ascii_lowercase() {
-        x - 32
-    } else if x.is_ascii_uppercase() {
-        x + 32
-    } else {
-        x
-    }
-}
-
+/// A word character for -w: ASCII letters, digits, '_', and any byte of a
+/// non-ASCII character (most of those are letters).
 #[inline]
 fn is_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-#[inline]
-fn class_contains(bm: &[u8; 32], c: u8) -> bool {
-    (bm[(c >> 3) as usize] >> (c & 7)) & 1 == 1
-}
-
-#[inline]
-fn class_match(bm: &[u8; 32], neg: bool, c: u8, ic: bool) -> bool {
-    let mut m = class_contains(bm, c);
-    if ic {
-        m |= class_contains(bm, other_case(c));
-    }
-    m ^ neg
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +1080,7 @@ impl Regex {
                     }
                 }
                 // Consuming instructions and Match become live threads.
-                Inst::Char(_) | Inst::Any | Inst::Class(_, _) | Inst::Match => {
+                Inst::Range(_, _) | Inst::Match => {
                     list.threads.push(Thread { pc, saves });
                 }
             }
@@ -841,25 +1159,9 @@ impl Regex {
             while i < clist.len() {
                 let pc = clist.threads[i].pc;
                 match &self.prog[pc] {
-                    Inst::Char(c) => {
-                        if pos < len
-                            && (text[pos] == *c || (self.icase && other_case(text[pos]) == *c))
-                        {
-                            let saves = clist.threads[i].saves.clone();
-                            self.add_thread(&mut nlist, &mut seen_n, pc + 1, saves, pos + 1, len);
-                        }
-                    }
-                    Inst::Any => {
-                        if pos < len {
-                            let saves = clist.threads[i].saves.clone();
-                            self.add_thread(&mut nlist, &mut seen_n, pc + 1, saves, pos + 1, len);
-                        }
-                    }
-                    Inst::Class(bm, neg) => {
-                        if pos < len && class_match(bm, *neg, text[pos], self.icase) {
-                            let saves = clist.threads[i].saves.clone();
-                            self.add_thread(&mut nlist, &mut seen_n, pc + 1, saves, pos + 1, len);
-                        }
+                    Inst::Range(lo, hi) if pos < len && (*lo..=*hi).contains(&text[pos]) => {
+                        let saves = clist.threads[i].saves.clone();
+                        self.add_thread(&mut nlist, &mut seen_n, pc + 1, saves, pos + 1, len);
                     }
                     Inst::Match => {
                         let start = clist.threads[i].saves[0].unwrap_or(pos);
@@ -889,13 +1191,52 @@ impl Regex {
 }
 
 // ---------------------------------------------------------------------------
+// Lazy DFA (grep's yes/no match)
+// ---------------------------------------------------------------------------
+
+const UNKNOWN: u32 = u32::MAX;
+/// State id flags: a match was found, or no match is possible any more.
+const MATCH: u32 = 1 << 31;
+const DEAD: u32 = 1 << 30;
+const ID: u32 = DEAD - 1;
+/// Transition on '\n' when the line just ended matches.
+const EOL_MATCH: u32 = u32::MAX - 1;
+/// Cache limit; a full cache starts again empty.
+const MAX_STATES: usize = 2048;
+
+/// States are sets of NFA program counters, made when the input first
+/// needs them. Transitions are per byte class; a state id carries the
+/// MATCH and DEAD flags, so the inner loop needs one table lookup.
+struct Dfa {
+    start: u32,
+    sets: Vec<Vec<u32>>,
+    trans: Vec<u32>,
+    ids: BTreeMap<Vec<u32>, u32>,
+}
+
+impl Dfa {
+    fn new() -> Dfa {
+        Dfa {
+            start: UNKNOWN,
+            sets: Vec::new(),
+            trans: Vec::new(),
+            ids: BTreeMap::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Regex
 // ---------------------------------------------------------------------------
 
 pub(crate) struct Regex {
     prog: Vec<Inst>,
     nslots: usize,
-    icase: bool,
+    /// Byte -> byte class: bytes that no instruction tells apart share one.
+    classes: [u8; 256],
+    ncls: usize,
+    /// Unanchored and anchored (-x) DFA caches.
+    dfa: [RefCell<Dfa>; 2],
 }
 
 impl Regex {
@@ -916,17 +1257,40 @@ impl Regex {
         let ngroups = p.gc;
         let mut prog: Vec<Inst> = Vec::new();
         prog.push(Inst::Save(0));
-        emit(&ast, &mut prog);
+        emit(&ast, &mut prog, syntax.icase);
         prog.push(Inst::Save(1));
         // Backstop: interval expansion can multiply the instruction count.
         if prog.len() > MAX_PROG_LEN {
             return Err(());
         }
         prog.push(Inst::Match);
+
+        let mut edge = [false; 257];
+        // '\n' gets its own class: find_line() treats it as a line end.
+        edge[b'\n' as usize] = true;
+        edge[b'\n' as usize + 1] = true;
+        for i in &prog {
+            if let Inst::Range(lo, hi) = i {
+                if lo <= hi {
+                    edge[*lo as usize] = true;
+                    edge[*hi as usize + 1] = true;
+                }
+            }
+        }
+        let mut classes = [0u8; 256];
+        let mut c = 0usize;
+        for b in 1..256 {
+            if edge[b] {
+                c += 1;
+            }
+            classes[b] = c as u8;
+        }
         Ok(Regex {
             prog,
             nslots: 2 * (ngroups + 1),
-            icase: syntax.icase,
+            classes,
+            ncls: c + 1,
+            dfa: [RefCell::new(Dfa::new()), RefCell::new(Dfa::new())],
         })
     }
 
@@ -940,8 +1304,209 @@ impl Regex {
     /// Boolean search used by grep. `whole_line` implements `-x` and `word`
     /// implements `-w`.
     pub fn is_match(&self, text: &[u8], whole_line: bool, word: bool) -> bool {
+        if !word {
+            if let Some(m) = self.dfa_match(text, whole_line) {
+                return m;
+            }
+        }
         // For -x the match must begin at column 0, so seed a single anchored
         // start thread; `accept` additionally requires it to end at the line end.
         self.exec(text, 0, whole_line, whole_line, word).is_some()
+    }
+
+    /// The program counters reached from `pcs` without consuming input.
+    /// `End` stays in the set unless `at_end`, to be resolved at the end.
+    fn closure(&self, pcs: &[u32], at_start: bool, at_end: bool) -> Vec<u32> {
+        let mut seen = vec![false; self.prog.len()];
+        let mut stack: Vec<u32> = pcs.to_vec();
+        let mut out = Vec::new();
+        while let Some(pc) = stack.pop() {
+            let p = pc as usize;
+            if seen[p] {
+                continue;
+            }
+            seen[p] = true;
+            match &self.prog[p] {
+                Inst::Jmp(x) => stack.push(*x as u32),
+                Inst::Split(a, b) => {
+                    stack.push(*a as u32);
+                    stack.push(*b as u32);
+                }
+                Inst::Save(_) => stack.push(pc + 1),
+                Inst::Start if at_start => stack.push(pc + 1),
+                Inst::Start => {}
+                Inst::End if at_end => stack.push(pc + 1),
+                Inst::End | Inst::Range(_, _) | Inst::Match => out.push(pc),
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The id of the state for `set`, with its flags.
+    fn intern(&self, d: &mut Dfa, set: Vec<u32>, anchored: bool) -> u32 {
+        if let Some(&id) = d.ids.get(&set) {
+            return id;
+        }
+        let m = self.prog.len() as u32 - 1;
+        let mut id = d.sets.len() as u32;
+        // Anchored (-x): only the end of the line counts, not a match inside.
+        if !anchored && set.contains(&m) {
+            id |= MATCH;
+        }
+        if set.is_empty() {
+            id |= DEAD;
+        }
+        d.trans.extend(core::iter::repeat_n(UNKNOWN, self.ncls));
+        d.ids.insert(set.clone(), id);
+        d.sets.push(set);
+        id
+    }
+
+    /// The next state after byte `b`, computed and stored on first use.
+    fn step(&self, d: &mut Dfa, s: u32, b: u8, anchored: bool) -> u32 {
+        let slot = (s & ID) as usize * self.ncls + self.classes[b as usize] as usize;
+        if b == b'\n' {
+            // Line end: a match, or the start of the next line.
+            let t = if self.eol_match(&d.sets[(s & ID) as usize]) {
+                EOL_MATCH
+            } else {
+                d.start
+            };
+            d.trans[slot] = t;
+            return t;
+        }
+        let mut next: Vec<u32> = d.sets[(s & ID) as usize]
+            .iter()
+            .filter(
+                |&&pc| matches!(self.prog[pc as usize], Inst::Range(lo, hi) if lo <= b && b <= hi),
+            )
+            .map(|&pc| pc + 1)
+            .collect();
+        if !anchored {
+            next.push(0); // a match may also start at the next byte
+        }
+        let set = self.closure(&next, false, false);
+        let t = self.intern(d, set, anchored);
+        d.trans[slot] = t;
+        t
+    }
+
+    /// Whether a line that ends in a state with this set matches.
+    fn eol_match(&self, set: &[u32]) -> bool {
+        let m = self.prog.len() as u32 - 1;
+        set.contains(&m) || self.closure(set, false, true).contains(&m)
+    }
+
+    /// The first matching line in `data[from..]` (lines end at '\n'):
+    /// (an index in that line, true). (Its start, false) when the DFA
+    /// gave up on the line: the caller checks it with is_match().
+    pub fn find_line(&self, data: &[u8], from: usize) -> Option<(usize, bool)> {
+        let mut d = self.dfa[0].borrow_mut();
+        if d.sets.len() >= MAX_STATES {
+            *d = Dfa::new();
+        }
+        if d.start == UNKNOWN {
+            let set = self.closure(&[0], true, false);
+            d.start = self.intern(&mut d, set, false);
+        }
+        let (n, cls) = (self.ncls, &self.classes);
+        let (mut s, mut i, mut line) = (d.start, from, from);
+        loop {
+            if s & DEAD != 0 {
+                // No match is possible in the rest of this line.
+                i += data[i..].iter().position(|&b| b == b'\n')? + 1;
+                line = i;
+                s = d.start;
+                continue;
+            }
+            if s & MATCH != 0 {
+                return Some((if i > line { i - 1 } else { line }, true));
+            }
+            // Hot loop: stop only at a flagged value.
+            let tr = &d.trans[..];
+            while i < data.len() {
+                let t = tr[s as usize * n + cls[data[i] as usize] as usize];
+                if t >= DEAD {
+                    break;
+                }
+                if t == d.start && data[i] == b'\n' {
+                    line = i + 1;
+                }
+                s = t;
+                i += 1;
+            }
+            if i == data.len() {
+                // A last line without '\n'.
+                let set = &d.sets[(s & ID) as usize];
+                return (line < data.len() && self.eol_match(set)).then_some((line, true));
+            }
+            let b = data[i];
+            let mut t = tr[s as usize * n + cls[b as usize] as usize];
+            if t == UNKNOWN {
+                if d.sets.len() >= MAX_STATES {
+                    return Some((line, false));
+                }
+                t = self.step(&mut d, s, b, false);
+            }
+            if t == EOL_MATCH {
+                return Some((i, true));
+            }
+            if b == b'\n' {
+                line = i + 1;
+            }
+            s = t;
+            i += 1;
+        }
+    }
+
+    /// Run the DFA over one line. None when the cache fills up.
+    fn dfa_match(&self, text: &[u8], anchored: bool) -> Option<bool> {
+        let mut d = self.dfa[anchored as usize].borrow_mut();
+        if d.sets.len() >= MAX_STATES {
+            *d = Dfa::new();
+        }
+        if d.start == UNKNOWN {
+            let set = self.closure(&[0], true, false);
+            d.start = self.intern(&mut d, set, anchored);
+        }
+        let (n, cls) = (self.ncls, &self.classes);
+        let mut s = d.start;
+        let mut i = 0;
+        loop {
+            if s & DEAD != 0 {
+                return Some(false);
+            }
+            if s & MATCH != 0 {
+                return Some(true);
+            }
+            // Hot loop: stop only at a flagged value (unknown, match, dead).
+            let tr = &d.trans[..];
+            while i < text.len() {
+                let t = tr[s as usize * n + cls[text[i] as usize] as usize];
+                if t >= DEAD {
+                    break;
+                }
+                s = t;
+                i += 1;
+            }
+            if i == text.len() {
+                break;
+            }
+            let b = text[i];
+            let t = tr[s as usize * n + cls[b as usize] as usize];
+            s = if t != UNKNOWN {
+                t
+            } else if d.sets.len() >= MAX_STATES {
+                return None;
+            } else {
+                self.step(&mut d, s, b, anchored)
+            };
+            i += 1;
+        }
+        // At the end of the line: resolve pending `$` anchors.
+        let set = &d.sets[(s & ID) as usize];
+        let m = self.prog.len() as u32 - 1;
+        Some(set.contains(&m) || self.closure(set, text.is_empty(), true).contains(&m))
     }
 }
