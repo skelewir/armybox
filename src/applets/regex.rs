@@ -1205,8 +1205,9 @@ const EOL_MATCH: u32 = u32::MAX - 1;
 const MAX_STATES: usize = 2048;
 
 /// States are sets of NFA program counters, made when the input first
-/// needs them. Transitions are per byte class; a state id carries the
-/// MATCH and DEAD flags, so the inner loop needs one table lookup.
+/// needs them. Transitions are per byte class. A state id is the offset of
+/// its row in `trans` (index * ncls) with the MATCH and DEAD flags, so the
+/// inner loop needs one add and one table lookup.
 struct Dfa {
     start: u32,
     sets: Vec<Vec<u32>>,
@@ -1233,10 +1234,10 @@ pub(crate) struct Regex {
     prog: Vec<Inst>,
     nslots: usize,
     /// Byte -> byte class: bytes that no instruction tells apart share one.
-    classes: [u8; 256],
+    classes: Box<[u8; 256]>,
     ncls: usize,
     /// Unanchored and anchored (-x) DFA caches.
-    dfa: [RefCell<Dfa>; 2],
+    dfa: Box<[RefCell<Dfa>; 2]>,
 }
 
 impl Regex {
@@ -1288,9 +1289,9 @@ impl Regex {
         Ok(Regex {
             prog,
             nslots: 2 * (ngroups + 1),
-            classes,
+            classes: Box::new(classes),
             ncls: c + 1,
-            dfa: [RefCell::new(Dfa::new()), RefCell::new(Dfa::new())],
+            dfa: Box::new([RefCell::new(Dfa::new()), RefCell::new(Dfa::new())]),
         })
     }
 
@@ -1349,7 +1350,7 @@ impl Regex {
             return id;
         }
         let m = self.prog.len() as u32 - 1;
-        let mut id = d.sets.len() as u32;
+        let mut id = d.trans.len() as u32;
         // Anchored (-x): only the end of the line counts, not a match inside.
         if !anchored && set.contains(&m) {
             id |= MATCH;
@@ -1365,10 +1366,11 @@ impl Regex {
 
     /// The next state after byte `b`, computed and stored on first use.
     fn step(&self, d: &mut Dfa, s: u32, b: u8, anchored: bool) -> u32 {
-        let slot = (s & ID) as usize * self.ncls + self.classes[b as usize] as usize;
+        let slot = (s & ID) as usize + self.classes[b as usize] as usize;
+        let row = (s & ID) as usize / self.ncls;
         if b == b'\n' {
             // Line end: a match, or the start of the next line.
-            let t = if self.eol_match(&d.sets[(s & ID) as usize]) {
+            let t = if self.eol_match(&d.sets[row]) {
                 EOL_MATCH
             } else {
                 d.start
@@ -1376,7 +1378,7 @@ impl Regex {
             d.trans[slot] = t;
             return t;
         }
-        let mut next: Vec<u32> = d.sets[(s & ID) as usize]
+        let mut next: Vec<u32> = d.sets[row]
             .iter()
             .filter(
                 |&&pc| matches!(self.prog[pc as usize], Inst::Range(lo, hi) if lo <= b && b <= hi),
@@ -1398,6 +1400,55 @@ impl Regex {
         set.contains(&m) || self.closure(set, false, true).contains(&m)
     }
 
+    /// Run the DFA from state `s` over `text[*i..]` until a transition
+    /// gives a flagged value (unknown, match, dead) or the text ends.
+    /// Returns the last plain state; `*i` is at the byte that stopped it.
+    #[inline(always)]
+    fn run(&self, tr: &[u32], mut s: u32, text: &[u8], i: &mut usize) -> u32 {
+        let cls = &self.classes;
+        let mut j = *i;
+        // SAFETY: `s` is always a plain state id (below DEAD), which is the
+        // offset of a full row of `tr`, and a byte class is below ncls.
+        let next =
+            |s: u32, b: u8| unsafe { *tr.get_unchecked(s as usize + cls[b as usize] as usize) };
+        while j + 4 <= text.len() {
+            let t = next(s, text[j]);
+            if t >= DEAD {
+                break;
+            }
+            let u = next(t, text[j + 1]);
+            if u >= DEAD {
+                j += 1;
+                s = t;
+                break;
+            }
+            let t = next(u, text[j + 2]);
+            if t >= DEAD {
+                j += 2;
+                s = u;
+                break;
+            }
+            let u = next(t, text[j + 3]);
+            if u >= DEAD {
+                j += 3;
+                s = t;
+                break;
+            }
+            s = u;
+            j += 4;
+        }
+        while j < text.len() {
+            let t = next(s, text[j]);
+            if t >= DEAD {
+                break;
+            }
+            s = t;
+            j += 1;
+        }
+        *i = j;
+        s
+    }
+
     /// The first matching line in `data[from..]` (lines end at '\n'):
     /// (an index in that line, true). (Its start, false) when the DFA
     /// gave up on the line: the caller checks it with is_match().
@@ -1410,50 +1461,47 @@ impl Regex {
             let set = self.closure(&[0], true, false);
             d.start = self.intern(&mut d, set, false);
         }
-        let (n, cls) = (self.ncls, &self.classes);
-        let (mut s, mut i, mut line) = (d.start, from, from);
+        let line_of = |i: usize| {
+            data[from..i]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(from, |k| from + k + 1)
+        };
+        let (mut s, mut i) = (d.start, from);
         loop {
             if s & DEAD != 0 {
                 // No match is possible in the rest of this line.
                 i += data[i..].iter().position(|&b| b == b'\n')? + 1;
-                line = i;
                 s = d.start;
                 continue;
             }
             if s & MATCH != 0 {
-                return Some((if i > line { i - 1 } else { line }, true));
+                // The byte before i made the match, so it is in the line;
+                // after a '\n' (or at `from`) the match is empty at i.
+                let k = if i > from && data[i - 1] != b'\n' {
+                    i - 1
+                } else {
+                    i
+                };
+                return Some((line_of(k), true));
             }
-            // Hot loop: stop only at a flagged value.
-            let tr = &d.trans[..];
-            while i < data.len() {
-                let t = tr[s as usize * n + cls[data[i] as usize] as usize];
-                if t >= DEAD {
-                    break;
-                }
-                if t == d.start && data[i] == b'\n' {
-                    line = i + 1;
-                }
-                s = t;
-                i += 1;
-            }
+            s = self.run(&d.trans, s, data, &mut i);
             if i == data.len() {
                 // A last line without '\n'.
-                let set = &d.sets[(s & ID) as usize];
+                let line = line_of(i);
+                let set = &d.sets[(s & ID) as usize / self.ncls];
                 return (line < data.len() && self.eol_match(set)).then_some((line, true));
             }
             let b = data[i];
-            let mut t = tr[s as usize * n + cls[b as usize] as usize];
+            let mut t = d.trans[(s & ID) as usize + self.classes[b as usize] as usize];
             if t == UNKNOWN {
                 if d.sets.len() >= MAX_STATES {
-                    return Some((line, false));
+                    return Some((line_of(i), false));
                 }
                 t = self.step(&mut d, s, b, false);
             }
             if t == EOL_MATCH {
-                return Some((i, true));
-            }
-            if b == b'\n' {
-                line = i + 1;
+                return Some((line_of(i), true));
             }
             s = t;
             i += 1;
@@ -1470,7 +1518,6 @@ impl Regex {
             let set = self.closure(&[0], true, false);
             d.start = self.intern(&mut d, set, anchored);
         }
-        let (n, cls) = (self.ncls, &self.classes);
         let mut s = d.start;
         let mut i = 0;
         loop {
@@ -1480,21 +1527,12 @@ impl Regex {
             if s & MATCH != 0 {
                 return Some(true);
             }
-            // Hot loop: stop only at a flagged value (unknown, match, dead).
-            let tr = &d.trans[..];
-            while i < text.len() {
-                let t = tr[s as usize * n + cls[text[i] as usize] as usize];
-                if t >= DEAD {
-                    break;
-                }
-                s = t;
-                i += 1;
-            }
+            s = self.run(&d.trans, s, text, &mut i);
             if i == text.len() {
                 break;
             }
             let b = text[i];
-            let t = tr[s as usize * n + cls[b as usize] as usize];
+            let t = d.trans[s as usize + self.classes[b as usize] as usize];
             s = if t != UNKNOWN {
                 t
             } else if d.sets.len() >= MAX_STATES {
@@ -1505,7 +1543,7 @@ impl Regex {
             i += 1;
         }
         // At the end of the line: resolve pending `$` anchors.
-        let set = &d.sets[(s & ID) as usize];
+        let set = &d.sets[(s & ID) as usize / self.ncls];
         let m = self.prog.len() as u32 - 1;
         Some(set.contains(&m) || self.closure(set, text.is_empty(), true).contains(&m))
     }
