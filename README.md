@@ -133,6 +133,9 @@ Notes:
   Long paths work when they are enabled in Windows.
 - Not on Windows: `sh`, `vi`, process, network, init and Linux system applets.
   `env` and `find -exec` start programs with `CreateProcess`.
+- `stat` opens the file and gives the real device, inode and link count.
+  `lstat` opens no file: in a directory walk (`find`, `ls`, `du`) it uses the
+  data that the directory listing returned, so it does not give inode or link count.
 - Smaller binary (about 11 KB less) with nightly:
   `cargo +nightly build --release --no-default-features --features windows -Zbuild-std=core,alloc --target x86_64-pc-windows-msvc --config 'target.x86_64-pc-windows-msvc.rustflags=["-Zunstable-options","-Cpanic=immediate-abort"]'`
 

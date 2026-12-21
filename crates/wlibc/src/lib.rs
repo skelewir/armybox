@@ -186,7 +186,6 @@ unsafe extern "C" {
     fn _lseeki64(fd: c_int, off: i64, whence: c_int) -> i64;
     fn _chsize_s(fd: c_int, size: i64) -> c_int;
     fn _commit(fd: c_int) -> c_int;
-    fn _stat64(path: *const c_char, buf: *mut Stat64) -> c_int;
     fn _fstat64(fd: c_int, buf: *mut Stat64) -> c_int;
     fn _getcwd(buf: *mut c_char, n: c_int) -> *mut c_char;
     fn _fullpath(abs: *mut c_char, rel: *const c_char, n: size_t) -> *mut c_char;
@@ -214,6 +213,7 @@ unsafe extern "C" {
 unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetFileAttributesA(path: *const c_char) -> u32;
+    fn GetFileAttributesExA(path: *const c_char, level: c_int, data: *mut AttrData) -> i32;
     fn SetFileAttributesA(path: *const c_char, attrs: u32) -> i32;
     fn FindFirstFileA(path: *const c_char, data: *mut FindData) -> Handle;
     fn FindNextFileA(h: Handle, data: *mut FindData) -> i32;
@@ -244,6 +244,7 @@ unsafe extern "system" {
         ov: *mut c_void,
     ) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    fn GetFileInformationByHandle(h: Handle, info: *mut FileInfo) -> i32;
     fn WideCharToMultiByte(
         cp: u32,
         flags: u32,
@@ -449,12 +450,92 @@ fn from_stat64(s: &Stat64, buf: &mut stat) {
     buf.st_ctime = s.st_ctime;
 }
 
+#[repr(C)]
+struct AttrData {
+    attrs: u32,
+    times: [u32; 6], // creation, last access, last write FILETIMEs
+    size_high: u32,
+    size_low: u32,
+}
+
+/// BY_HANDLE_FILE_INFORMATION
+#[repr(C)]
+struct FileInfo {
+    attrs: u32,
+    times: [u32; 6],
+    serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+/// FILETIME (100 ns ticks since 1601) as Unix seconds and nanoseconds.
+fn unix_time(lo: u32, hi: u32) -> (i64, i64) {
+    let t = (((hi as u64) << 32) | lo as u64) as i64 - 116_444_736_000_000_000;
+    (t.div_euclid(10_000_000), t.rem_euclid(10_000_000) * 100)
+}
+
+/// The same rule as UCRT _stat: these extensions get the execute bits.
+fn is_exe_name(p: &[u8]) -> bool {
+    let n = p.len();
+    if n < 4 || p[n - 4] != b'.' {
+        return false;
+    }
+    let e = [p[n - 3] | 0x20, p[n - 2] | 0x20, p[n - 1] | 0x20];
+    matches!(&e, b"exe" | b"com" | b"bat" | b"cmd")
+}
+
+/// Fill buf like UCRT _stat64 does, from the attributes, the three
+/// FILETIMEs (creation, last access, last write) and the size.
+fn fill_stat(p: &[u8], attrs: u32, t: &[u32; 6], size: u64, b: &mut stat) {
+    let dir = attrs & ATTR_DIRECTORY != 0;
+    let mut mode = if dir {
+        S_IFDIR | 0o555
+    } else {
+        S_IFREG | 0o444
+    };
+    if attrs & ATTR_READONLY == 0 {
+        mode |= 0o222;
+    }
+    if !dir && is_exe_name(p) {
+        mode |= 0o111;
+    }
+    *b = unsafe { core::mem::zeroed() };
+    b.st_nlink = 1;
+    b.st_mode = mode;
+    b.st_size = if dir { 0 } else { size as i64 };
+    b.st_blksize = 4096;
+    b.st_blocks = (b.st_size + 4095) / 4096 * 8; // 512-byte units of 4 KiB clusters
+    (b.st_ctime, b.st_ctime_nsec) = unix_time(t[0], t[1]);
+    (b.st_atime, b.st_atime_nsec) = unix_time(t[2], t[3]);
+    (b.st_mtime, b.st_mtime_nsec) = unix_time(t[4], t[5]);
+}
+
+/// stat through a file handle: follows links and gives the real device
+/// (volume serial), inode (file index) and link count.
 pub unsafe fn stat(path: *const c_char, buf: *mut stat) -> c_int {
-    let mut s: Stat64 = unsafe { core::mem::zeroed() };
-    if unsafe { _stat64(path, &mut s) } != 0 {
+    let h = unsafe { CreateFileA(path, 0x80, 7, null(), 3, 0x0200_0000, 0) };
+    if h == INVALID_HANDLE {
+        return fail();
+    }
+    let mut i: FileInfo = unsafe { core::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(h, &mut i) } != 0;
+    if !ok {
+        fail();
+    }
+    unsafe { CloseHandle(h) };
+    if !ok {
         return -1;
     }
-    from_stat64(&s, unsafe { &mut *buf });
+    let p = unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes();
+    let size = ((i.size_high as u64) << 32) | i.size_low as u64;
+    let b = unsafe { &mut *buf };
+    fill_stat(p, i.attrs, &i.times, size, b);
+    b.st_dev = i.serial as u64;
+    b.st_ino = ((i.index_high as u64) << 32) | i.index_low as u64;
+    b.st_nlink = i.links as u64;
     0
 }
 
@@ -469,10 +550,6 @@ pub unsafe fn fstat(fd: c_int, buf: *mut stat) -> c_int {
 
 /// True when the path is a symbolic link or a junction.
 unsafe fn is_link(path: *const c_char) -> bool {
-    let attrs = unsafe { GetFileAttributesA(path) };
-    if attrs == INVALID_ATTRS || attrs & ATTR_REPARSE == 0 {
-        return false;
-    }
     let mut fd: FindData = unsafe { core::mem::zeroed() };
     let h = unsafe { FindFirstFileA(path, &mut fd) };
     if h == INVALID_HANDLE {
@@ -482,15 +559,34 @@ unsafe fn is_link(path: *const c_char) -> bool {
     fd.reparse_tag == TAG_SYMLINK || fd.reparse_tag == TAG_MOUNT_POINT
 }
 
+/// lstat from one GetFileAttributesExA call: no file handle is opened, so a
+/// tree walk stays fast. st_dev, st_ino and st_nlink are not known here.
 pub unsafe fn lstat(path: *const c_char, buf: *mut stat) -> c_int {
-    if unsafe { is_link(path) } {
+    let p = unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes();
+    if let Some(m) = cached(p) {
         let b = unsafe { &mut *buf };
-        *b = unsafe { core::mem::zeroed() };
-        b.st_mode = S_IFLNK | 0o777;
-        b.st_nlink = 1;
+        fill_stat(p, m.attrs, &m.times, m.size, b);
+        if m.attrs & ATTR_REPARSE != 0 && (m.tag == TAG_SYMLINK || m.tag == TAG_MOUNT_POINT) {
+            b.st_mode = S_IFLNK | 0o777;
+            b.st_size = 0;
+            b.st_blocks = 0;
+        }
         return 0;
     }
-    unsafe { stat(path, buf) }
+    let mut a: AttrData = unsafe { core::mem::zeroed() };
+    if unsafe { GetFileAttributesExA(path, 0, &mut a) } == 0 {
+        return fail();
+    }
+    let p = unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes();
+    let size = ((a.size_high as u64) << 32) | a.size_low as u64;
+    let b = unsafe { &mut *buf };
+    fill_stat(p, a.attrs, &a.times, size, b);
+    if a.attrs & ATTR_REPARSE != 0 && unsafe { is_link(path) } {
+        b.st_mode = S_IFLNK | 0o777;
+        b.st_size = 0;
+        b.st_blocks = 0;
+    }
+    0
 }
 
 pub unsafe fn access(path: *const c_char, mode: c_int) -> c_int {
@@ -686,6 +782,74 @@ pub struct DIR {
     pending: bool,
     data: FindData,
     ent: dirent64,
+    path: [u8; PATH_MAX],
+    path_len: usize,
+    batch: Batch,
+}
+
+/// The entries of the last getdents64 call, kept so that lstat() of
+/// "dir/name" right after it needs no file system call.
+const BATCH_MAX: usize = 256;
+struct Batch {
+    n: usize,
+    used: usize,
+    meta: [Meta; BATCH_MAX],
+    names: [u8; 8192],
+}
+
+struct Meta {
+    attrs: u32,
+    times: [u32; 6],
+    size: u64,
+    tag: u32,
+    off: u16,
+    len: u16,
+}
+
+impl Batch {
+    /// Keep one entry; false when there is no room.
+    fn push(&mut self, f: &FindData, len: usize) -> bool {
+        if self.n == BATCH_MAX || self.used + len > self.names.len() {
+            return false;
+        }
+        self.names[self.used..self.used + len].copy_from_slice(&f.name[..len]);
+        self.meta[self.n] = Meta {
+            attrs: f.attrs,
+            times: f.times,
+            size: ((f.size_high as u64) << 32) | f.size_low as u64,
+            tag: f.reparse_tag,
+            off: self.used as u16,
+            len: len as u16,
+        };
+        self.n += 1;
+        self.used += len;
+        true
+    }
+}
+
+fn trim_sep(mut p: &[u8]) -> &[u8] {
+    while p.len() > 1 && matches!(p[p.len() - 1], b'/' | b'\\') {
+        p = &p[..p.len() - 1];
+    }
+    p
+}
+
+/// Find "dir/name" in the last batch of an open directory.
+fn cached(path: &[u8]) -> Option<&'static Meta> {
+    let cut = path.iter().rposition(|&c| c == b'/' || c == b'\\')?;
+    let (dir, name) = (trim_sep(&path[..=cut]), &path[cut + 1..]);
+    let dirs = unsafe { &*core::ptr::addr_of!(DIRS) };
+    for &d in dirs.iter().filter(|d| !d.is_null()) {
+        let d = unsafe { &*d };
+        if trim_sep(&d.path[..d.path_len]) != dir {
+            continue;
+        }
+        let b = &d.batch;
+        return b.meta[..b.n]
+            .iter()
+            .find(|m| &b.names[m.off as usize..(m.off + m.len) as usize] == name);
+    }
+    None
 }
 
 const MAX_DIRS: usize = 64;
@@ -728,10 +892,13 @@ pub unsafe fn opendir(path: *const c_char) -> *mut DIR {
         fail();
         return null_mut();
     }
-    unsafe {
-        (*d).h = h;
-        (*d).pending = true;
-    }
+    let dd = unsafe { &mut *d };
+    dd.h = h;
+    dd.pending = true;
+    dd.path[..i].copy_from_slice(&pat[..i]);
+    dd.path_len = i;
+    dd.batch.n = 0;
+    dd.batch.used = 0;
     d
 }
 
@@ -806,17 +973,17 @@ pub unsafe fn syscall(num: c_long, fd: c_int, buf: *mut u8, len: usize) -> c_lon
     const HDR: usize = core::mem::offset_of!(dirent64, d_name);
     let mut off = 0;
     unsafe {
+        (*d).batch.n = 0;
+        (*d).batch.used = 0;
         // next_entry() clears pending at the end of the directory.
         loop {
             if !(*d).pending {
                 break;
             }
-            let need = {
-                let f = &(*d).data;
-                let n = f.name.iter().position(|&c| c == 0).unwrap_or(255).min(255);
-                (HDR + n + 1 + 7) & !7
-            };
-            if off + need > len {
+            let f = &(*d).data;
+            let n = f.name.iter().position(|&c| c == 0).unwrap_or(255).min(255);
+            let need = (HDR + n + 1 + 7) & !7;
+            if off + need > len || !(*d).batch.push(f, n) {
                 break;
             }
             let Some(n) = next_entry(d) else { break };
