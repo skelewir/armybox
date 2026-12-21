@@ -229,7 +229,10 @@ pub fn date(argc: i32, argv: *const *const u8) -> i32 {
     }
     let t = unsafe { &*tm_ptr };
 
-    // Timezone abbreviation for %Z.
+    // Timezone abbreviation for %Z. The UCRT tm has no tm_zone.
+    #[cfg(windows)]
+    let zone: &[u8] = if utc { b"UTC" } else { b"" };
+    #[cfg(not(windows))]
     let zone: &[u8] = if utc {
         b"UTC"
     } else if !t.tm_zone.is_null() {

@@ -326,7 +326,7 @@ pub fn clear_errno() {
 /// Constants Bionic has but the libc crate does not bind for Android
 /// (`SCHED_OTHER` in sched.h, `_PC_FILESIZEBITS` in unistd.h). Applets
 /// reference these via `sys::` so a single code path works everywhere.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", windows)))]
 pub use libc::{_PC_FILESIZEBITS, SCHED_OTHER};
 #[cfg(target_os = "android")]
 pub const SCHED_OTHER: libc::c_int = 0;
@@ -335,7 +335,7 @@ pub const _PC_FILESIZEBITS: libc::c_int = 0;
 
 /// reboot(2) commands; kernel ABI from linux/reboot.h, unbound in the libc
 /// crate for Android.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", windows)))]
 pub use libc::{RB_AUTOBOOT, RB_HALT_SYSTEM, RB_POWER_OFF};
 #[cfg(target_os = "android")]
 pub const RB_AUTOBOOT: libc::c_int = 0x01234567u32 as i32;
@@ -346,6 +346,7 @@ pub const RB_POWER_OFF: libc::c_int = 0x4321fedcu32 as i32;
 
 /// reboot(2). Bionic has the syscall but the libc crate binds no wrapper for
 /// Android, so issue it directly there.
+#[cfg(not(windows))]
 pub fn reboot(cmd: libc::c_int) -> i32 {
     #[cfg(not(target_os = "android"))]
     unsafe {
@@ -367,6 +368,7 @@ pub fn reboot(cmd: libc::c_int) -> i32 {
 
 /// gethostid(3). Bionic has no gethostid at all; there, mirror glibc's
 /// storage semantics: the 4 bytes in /etc/hostid if present, else 0.
+#[cfg(not(windows))]
 pub fn gethostid() -> i64 {
     #[cfg(not(target_os = "android"))]
     unsafe {
@@ -394,7 +396,7 @@ pub fn gethostid() -> i64 {
 /// matches libc's rtentry field-for-field (on LP64 the rt_tos/rt_class/rt_pad4
 /// group occupies exactly the kernel's `void *rt_pad4` slot), so route and
 /// ifup share one construction path on every platform.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", windows)))]
 pub use libc::{RTF_GATEWAY, RTF_HOST, RTF_UP, rtentry};
 #[cfg(target_os = "android")]
 pub const RTF_UP: libc::c_ushort = 0x0001;

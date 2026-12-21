@@ -150,6 +150,23 @@ rustflags = [
 ]
 
 # ============================================================================
+# x86_64 Windows (MSVC) - static vcruntime, system UCRT (ucrtbase.dll)
+# Build with: cargo build --release --no-default-features --features windows
+# ============================================================================
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    # Use the UCRT DLL that ships with Windows 10+ instead of a static copy
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+    "-C", "link-arg=/OPT:REF,ICF",
+    "-C", "link-arg=/EMITTOOLVERSIONINFO:NO",
+    "-C", "link-arg=/EMITPOGOPHASEINFO",
+    "-C", "link-arg=/Brepro",
+]
+# build.rs adds the manifest (UTF-8 code page, long paths) and an 8 MiB stack
+
+# ============================================================================
 # Build aliases
 # ============================================================================
 [alias]
@@ -161,5 +178,7 @@ build-fast = "build --release --profile release-fast"
 build-static = "build --release --target x86_64-unknown-linux-musl"
 # Build for Android ARM64
 build-android = "build --release --target aarch64-linux-android"
+# Build the Windows applet set (x86_64-pc-windows-msvc)
+build-windows = "build --release --no-default-features --features windows"
 # Build for Android ARMv7
 build-android-arm = "build --release --target armv7-linux-androideabi"

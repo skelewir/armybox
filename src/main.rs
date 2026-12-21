@@ -7,12 +7,17 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)] // main() takes raw pointer argv from C
 
 extern crate armybox;
+#[cfg(windows)]
+extern crate wlibc as libc;
 
 use armybox::{applets, io, run_applet};
 
 /// Main entry point
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    #[cfg(windows)]
+    libc::init();
+
     if argc < 1 || argv.is_null() {
         return 1;
     }
@@ -75,11 +80,28 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 }
 
 /// Get basename from path
+#[cfg(not(windows))]
 fn basename(path: &[u8]) -> &[u8] {
     let pos = path.iter().rposition(|&c| c == b'/');
     match pos {
         Some(p) => &path[p + 1..],
         None => path,
+    }
+}
+
+/// Get basename from path, without the ".exe" suffix
+#[cfg(windows)]
+fn basename(path: &[u8]) -> &[u8] {
+    let name = match path
+        .iter()
+        .rposition(|&c| c == b'/' || c == b'\\' || c == b':')
+    {
+        Some(p) => &path[p + 1..],
+        None => path,
+    };
+    match name.len().checked_sub(4) {
+        Some(n) if name[n..].eq_ignore_ascii_case(b".exe") => &name[..n],
+        _ => name,
     }
 }
 
@@ -118,18 +140,28 @@ fn print_version() {
 /// Install symlinks for all applets
 fn install_symlinks(dir: &[u8]) -> i32 {
     // Get path to ourselves
-    let self_path = b"/proc/self/exe";
-
     let mut target = [0u8; 4096];
-    let mut target_buf = [0u8; 4096];
-    target_buf[..self_path.len()].copy_from_slice(self_path);
-    target_buf[self_path.len()] = 0;
 
+    #[cfg(not(windows))]
+    let n = {
+        let self_path = b"/proc/self/exe";
+        let mut target_buf = [0u8; 4096];
+        target_buf[..self_path.len()].copy_from_slice(self_path);
+        target_buf[self_path.len()] = 0;
+
+        unsafe {
+            libc::readlink(
+                target_buf.as_ptr() as *const libc::c_char,
+                target.as_mut_ptr() as *mut libc::c_char,
+                target.len() - 1,
+            )
+        }
+    };
+    #[cfg(windows)]
     let n = unsafe {
-        libc::readlink(
-            target_buf.as_ptr() as *const libc::c_char,
+        libc::exe_path(
             target.as_mut_ptr() as *mut libc::c_char,
-            target.len() - 1,
+            target.len() as u32,
         )
     };
 
@@ -182,6 +214,12 @@ fn install_symlinks(dir: &[u8]) -> i32 {
         b"sleep",
     ];
     for &name in names {
+        // Windows builds carry fewer applets; link only those present.
+        #[cfg(windows)]
+        if !armybox::is_applet(name) {
+            continue;
+        }
+
         // Build link path: dir/name
         let mut link_path = [0u8; 4096];
         let mut len = 0;
@@ -205,11 +243,29 @@ fn install_symlinks(dir: &[u8]) -> i32 {
             }
         }
 
+        // Windows finds programs by extension
+        #[cfg(windows)]
+        for &c in b".exe" {
+            if len < link_path.len() - 1 {
+                link_path[len] = c;
+                len += 1;
+            }
+        }
+
         // Remove existing link
         io::unlink(&link_path[..len]);
 
-        // Create symlink
-        if io::symlink(target_path, &link_path[..len]) == 0 {
+        // Create symlink. Windows: a hard link needs no extra rights,
+        // but works only on the same volume.
+        #[cfg(not(windows))]
+        let made = io::symlink(target_path, &link_path[..len]);
+        #[cfg(windows)]
+        let made = if io::link(target_path, &link_path[..len]) == 0 {
+            0
+        } else {
+            io::symlink(target_path, &link_path[..len])
+        };
+        if made == 0 {
             count += 1;
         } else {
             io::write_str(2, b"armybox: failed to create ");

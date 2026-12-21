@@ -19,6 +19,7 @@ use crate::io;
 /// - 0: Success
 /// - >0: An error occurred
 pub fn env(argc: i32, argv: *const *const u8) -> i32 {
+    #[cfg(not(windows))]
     unsafe extern "C" {
         static environ: *const *const libc::c_char;
     }
@@ -95,6 +96,16 @@ pub fn env(argc: i32, argv: *const *const u8) -> i32 {
         // Exec the utility with the remaining argv (already NUL-terminated by
         // the OS) in the (possibly modified) environment.
         let file = unsafe { *argv.add(i as usize) };
+        // Windows has no exec: run the utility and pass on its exit code.
+        #[cfg(windows)]
+        {
+            let code =
+                unsafe { libc::spawn_wait(argv.add(i as usize) as *const *const libc::c_char) };
+            if code >= 0 {
+                return code;
+            }
+        }
+        #[cfg(not(windows))]
         unsafe {
             libc::execvp(
                 file as *const libc::c_char,
@@ -112,6 +123,8 @@ pub fn env(argc: i32, argv: *const *const u8) -> i32 {
 
     // List mode.
     unsafe {
+        #[cfg(windows)]
+        let environ = libc::environ();
         let mut j = 0;
         while !(*environ.add(j)).is_null() {
             let e = io::cstr_to_slice(*environ.add(j) as *const u8);

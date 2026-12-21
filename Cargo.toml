@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/abp", "crates/zstd-nostd"]
+members = [".", "crates/abp", "crates/zstd-nostd", "crates/wlibc"]
 
 [package]
 name = "armybox"
@@ -79,6 +79,30 @@ full = [
     # Package manager
     "apk",
     "abp",
+]
+
+# Applets that work on Windows (x86_64-pc-windows-msvc, see crates/wlibc):
+# cargo build --release --no-default-features --features windows
+windows = ["alloc",
+    # File utilities
+    "basename", "cat", "chmod", "cp", "dd", "dirname", "file", "find", "install",
+    "link", "ln", "ls", "mkdir", "mktemp", "mv", "patch", "pwd", "readlink",
+    "realpath", "rm", "rmdir", "shred", "split", "stat", "sync", "touch",
+    "truncate", "unlink",
+    # Text utilities
+    "awk", "comm", "cut", "dos2unix", "echo", "expand", "fmt", "fold", "grep",
+    "head", "nl", "paste", "printf", "rev", "sed", "seq", "sort", "strings",
+    "tac", "tail", "tee", "tr", "unexpand", "uniq", "unix2dos", "wc", "yes",
+    # System utilities
+    "cal", "date", "du", "env", "hostname", "nproc", "printenv", "shuf",
+    "sleep", "tty", "uname", "usleep", "whoami",
+    # Archive utilities
+    "bzip2", "compress", "cpio", "gzip", "tar", "unzip", "xz", "zstd",
+    # Misc utilities
+    "ascii", "base64", "boolean", "cmp", "count", "diff", "expr", "factor",
+    "getopt", "hash", "help", "hexdump", "iconv", "mcookie", "mkpasswd",
+    "pwgen", "readelf", "test", "ts", "tsort", "unicode", "uudecode",
+    "uuencode", "uuidgen",
 ]
 
 # Minimal useful set for basic shell use
@@ -464,10 +488,16 @@ apk = ["alloc"]    # Alpine Package Keeper (APK) package manager
 abp = ["alloc", "dep:abp"]  # Armybox Package Manager (ABP)
 
 [dependencies]
-# Core dependency - provides syscall interface
-libc = "0.2"
 abp = { version = "0.2.1", path = "crates/abp", optional = true, default-features = false, features = ["alloc"] }
 zstd-nostd = { version = "0.2.0", path = "crates/zstd-nostd", optional = true, default-features = false, features = ["alloc"] }
+
+# Core dependency - provides syscall interface
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
+
+# On Windows, a small POSIX shim over the UCRT stands in for libc
+[target.'cfg(windows)'.dependencies]
+wlibc = { path = "crates/wlibc" }
 
 [dev-dependencies]
 # Tests and benches only (benches/ run the binary under criterion)

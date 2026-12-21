@@ -58,6 +58,10 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+// On Windows, a POSIX shim over the UCRT stands in for libc.
+#[cfg(windows)]
+extern crate wlibc as libc;
+
 pub mod applets;
 pub mod io;
 pub mod sys;

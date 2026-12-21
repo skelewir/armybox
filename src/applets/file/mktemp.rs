@@ -39,7 +39,25 @@ pub fn mktemp(argc: i32, argv: *const *const u8) -> i32 {
         }
     }
 
+    #[cfg(not(windows))]
     let template = template.unwrap_or(b"/tmp/tmp.XXXXXX");
+
+    // Windows has no /tmp: default to %TEMP%.
+    #[cfg(windows)]
+    let mut buf = [0u8; 256];
+    #[cfg(windows)]
+    let template = match template {
+        Some(t) => t,
+        None => {
+            let tmp = io::getenv(b"TEMP").unwrap_or(b".");
+            let tail = b"\\tmp.XXXXXX";
+            let n = tmp.len().min(buf.len() - tail.len() - 1);
+            buf[..n].copy_from_slice(&tmp[..n]);
+            buf[n..n + tail.len()].copy_from_slice(tail);
+            &buf[..n + tail.len()]
+        }
+    };
+
     create_temp(template, dir)
 }
 

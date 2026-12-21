@@ -377,44 +377,52 @@ fn run_exec(template: &[&[u8]], path: &[u8], ret: &mut i32) -> bool {
         args.push(v);
     }
 
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        io::write_str(2, b"find: fork failed\n");
-        *ret = 1;
-        return false;
-    }
-    if pid == 0 {
-        // Child.
-        let mut cstrings: Vec<CString> = Vec::with_capacity(args.len());
-        for a in &args {
-            let mut v = Vec::with_capacity(a.len() + 1);
-            v.extend_from_slice(a);
-            v.push(0);
-            if let Ok(cs) = CString::from_vec_with_nul(v) {
-                cstrings.push(cs);
-            }
-        }
-        let ptrs: Vec<*const libc::c_char> = cstrings
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain(core::iter::once(core::ptr::null()))
-            .collect();
-        if !ptrs.is_empty() {
-            unsafe {
-                libc::execvp(ptrs[0], ptrs.as_ptr());
-            }
-        }
-        io::write_str(2, b"find: exec failed\n");
-        unsafe {
-            libc::_exit(127);
+    let mut cstrings: Vec<CString> = Vec::with_capacity(args.len());
+    for a in &args {
+        let mut v = Vec::with_capacity(a.len() + 1);
+        v.extend_from_slice(a);
+        v.push(0);
+        if let Ok(cs) = CString::from_vec_with_nul(v) {
+            cstrings.push(cs);
         }
     }
+    let ptrs: Vec<*const libc::c_char> = cstrings
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(core::iter::once(core::ptr::null()))
+        .collect();
 
-    let mut status = 0i32;
-    unsafe {
-        libc::waitpid(pid, &mut status, 0);
-    }
-    let ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+    // Windows has no fork: start the command and wait for it.
+    #[cfg(windows)]
+    let ok = unsafe { libc::spawn_wait(ptrs.as_ptr()) } == 0;
+
+    #[cfg(not(windows))]
+    let ok = {
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            io::write_str(2, b"find: fork failed\n");
+            *ret = 1;
+            return false;
+        }
+        if pid == 0 {
+            // Child.
+            if !ptrs.is_empty() {
+                unsafe {
+                    libc::execvp(ptrs[0], ptrs.as_ptr());
+                }
+            }
+            io::write_str(2, b"find: exec failed\n");
+            unsafe {
+                libc::_exit(127);
+            }
+        }
+
+        let mut status = 0i32;
+        unsafe {
+            libc::waitpid(pid, &mut status, 0);
+        }
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    };
     if !ok {
         *ret = 1;
     }

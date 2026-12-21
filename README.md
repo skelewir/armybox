@@ -110,6 +110,32 @@ adb shell chmod +x /data/local/tmp/armybox
 adb shell /data/local/tmp/armybox --list
 ```
 
+## 🪟 Windows Support
+
+A native Windows build (`x86_64-pc-windows-msvc`) carries 100 applets: file,
+text, archive and checksum tools plus a few system ones. It needs only the
+Universal CRT that ships with Windows 10 and later; there is no other runtime.
+On Windows, `crates/wlibc` stands in for `libc`: a small POSIX layer over the
+UCRT and kernel32, so most applets compile unchanged.
+
+```powershell
+# Build (= cargo build --release --no-default-features --features windows)
+cargo build-windows
+
+# Create NAME.exe links for the common applets (hard links on the same
+# volume, else symbolic links, which need Developer Mode)
+target\release\armybox.exe --install C:\tools\armybox
+```
+
+Notes:
+
+- Paths and arguments are UTF-8 (the embedded manifest sets the code page).
+  Long paths work when they are enabled in Windows.
+- Not on Windows: `sh`, `vi`, process, network, init and Linux system applets.
+  `env` and `find -exec` start programs with `CreateProcess`.
+- Smaller binary (about 11 KB less) with nightly:
+  `cargo +nightly build --release --no-default-features --features windows -Zbuild-std=core,alloc --target x86_64-pc-windows-msvc --config 'target.x86_64-pc-windows-msvc.rustflags=["-Zunstable-options","-Cpanic=immediate-abort"]'`
+
 ## 📦 Usage
 
 ### Direct Invocation

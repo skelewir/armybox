@@ -53,6 +53,19 @@ jobs:
           key: ${{ matrix.profile }}
       - run: cargo test --workspace --profile ${{ matrix.profile }}
 
+  # Native Windows build (crates/wlibc) with the applets that work there
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      - run: cargo build-windows
+      - run: target/release/armybox.exe --list
+      - run: echo hello | target/release/armybox.exe tr a-z A-Z
+
   # The rust-version every crate declares; keep in sync with the Cargo.toml files
   msrv:
     runs-on: ubuntu-latest
