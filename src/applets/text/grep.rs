@@ -31,6 +31,12 @@ struct Opts {
     suppress_errors: bool,
     whole_line: bool,
     word: bool,
+    list_nonmatch: bool,    // -L
+    only_matching: bool,    // -o
+    recursive: bool,        // -r, -R
+    max_count: Option<u64>, // -m
+    before: u64,            // -B
+    after: u64,             // -A
 }
 
 impl Opts {
@@ -47,6 +53,12 @@ impl Opts {
             suppress_errors: false,
             whole_line: false,
             word: false,
+            list_nonmatch: false,
+            only_matching: false,
+            recursive: false,
+            max_count: None,
+            before: 0,
+            after: 0,
         }
     }
 }
@@ -361,6 +373,51 @@ struct Matcher {
 }
 
 impl Matcher {
+    /// For -o: the leftmost (then longest) match in `line` at or after
+    /// `from`.
+    fn find_at(&self, line: &[u8], from: usize, opts: &Opts) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        let mut keep = |s: usize, e: usize| {
+            if best.is_none_or(|(bs, be)| s < bs || (s == bs && e > be)) {
+                best = Some((s, e));
+            }
+        };
+        match &self.compiled {
+            Compiled::Regex(progs) => {
+                for p in progs {
+                    let mut f = from;
+                    while let Some(c) = p.search(line, f) {
+                        if bounds_ok(line, c.start(), c.end(), opts) {
+                            keep(c.start(), c.end());
+                            break;
+                        }
+                        f = c.start() + 1;
+                        if f > line.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Compiled::Fixed(pats) => {
+                for p in pats {
+                    let mut f = from;
+                    while let Some(s) = p.find(line, f) {
+                        let e = s + p.needle.len();
+                        if e > line.len() {
+                            break;
+                        }
+                        if bounds_ok(line, s, e, opts) {
+                            keep(s, e);
+                            break;
+                        }
+                        f = s + 1;
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// `has_literal`: the prefilter already found its literal in the line.
     fn matches(&self, line: &[u8], opts: &Opts, has_literal: bool) -> bool {
         match &self.compiled {
@@ -470,9 +527,12 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
                     b's' => opts.suppress_errors = true,
                     b'x' => opts.whole_line = true,
                     b'w' => opts.word = true,
+                    b'L' => opts.list_nonmatch = true,
+                    b'o' => opts.only_matching = true,
+                    b'r' | b'R' => opts.recursive = true,
                     b'H' => with_filename = Some(true),
                     b'h' => with_filename = Some(false),
-                    b'e' | b'f' => {
+                    b'e' | b'f' | b'm' | b'A' | b'B' | b'C' => {
                         // Option value: rest of this cluster, else next argument.
                         let val: Option<&[u8]> = if j + 1 < arg.len() {
                             let v = &arg[j + 1..];
@@ -486,6 +546,19 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
                             io::write_str(2, b"grep: option requires an argument\n");
                             return 2;
                         };
+                        if c != b'e' && c != b'f' {
+                            let Some(n) = crate::sys::parse_u64(v) else {
+                                io::write_str(2, b"grep: invalid number\n");
+                                return 2;
+                            };
+                            match c {
+                                b'm' => opts.max_count = Some(n),
+                                b'A' => opts.after = n,
+                                b'B' => opts.before = n,
+                                _ => (opts.before, opts.after) = (n, n),
+                            }
+                            break;
+                        }
                         if c == b'e' {
                             split_patterns(v, &mut patterns);
                         } else {
@@ -602,13 +675,23 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
         line_re,
     };
 
-    let files = operands;
-    let multiple_files = files.len() > 1;
-    let show_name = with_filename.unwrap_or(multiple_files);
+    let multiple_files = operands.len() > 1;
+    let show_name = with_filename.unwrap_or(multiple_files || opts.recursive);
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    if opts.recursive && operands.is_empty() {
+        walk(b"", &mut files);
+    }
+    for &f in &operands {
+        if opts.recursive && is_dir(f, true) {
+            walk(f, &mut files);
+        } else {
+            files.push(f.to_vec());
+        }
+    }
 
     let mut found_any = false;
 
-    if files.is_empty() {
+    if operands.is_empty() && !opts.recursive {
         // stdin
         let r = process_source(
             0,
@@ -622,7 +705,8 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
             found_any = true;
         }
     } else {
-        for &f in &files {
+        for f in &files {
+            let f = &f[..];
             let is_stdin = f == b"-";
             let fd = if is_stdin {
                 0
@@ -695,6 +779,48 @@ struct State {
     count: u64,
     line_no: u64,
     any: bool,
+    /// Context (-A/-B/-C): the number of the last line written (0: none),
+    /// and the after-context lines still to write.
+    last_out: u64,
+    after_left: u64,
+}
+
+/// Write one output line. `sep` is ':' for a selected line, '-' for a
+/// context line. With context, a gap in the line numbers writes "--".
+#[allow(clippy::too_many_arguments)]
+fn put_line(
+    st: &mut State,
+    name: &[u8],
+    show_name: bool,
+    opts: &Opts,
+    sep: u8,
+    no: u64,
+    text: &[u8],
+) {
+    if opts.before + opts.after > 0 && !opts.only_matching {
+        if st.last_out != 0 && no > st.last_out + 1 {
+            st.out.put(b"--\n");
+        }
+        st.last_out = no;
+    }
+    if show_name {
+        st.out.put(name);
+        st.out.put(&[sep]);
+    }
+    if opts.line_numbers {
+        st.out.num(no);
+        st.out.put(&[sep]);
+    }
+    st.out.put(text);
+    st.out.put(b"\n");
+}
+
+/// For -o and -w: whether the match at `s..e` obeys -x and -w.
+fn bounds_ok(line: &[u8], s: usize, e: usize, opts: &Opts) -> bool {
+    if opts.whole_line {
+        return s == 0 && e == line.len();
+    }
+    !opts.word || ((s == 0 || !is_word(line[s - 1])) && (e == line.len() || !is_word(line[e])))
 }
 
 /// Search the lines in `data`. Returns true when -l can stop reading.
@@ -706,13 +832,18 @@ fn search(
     show_name: bool,
     st: &mut State,
 ) -> bool {
+    let ctx = opts.before + opts.after > 0;
+    let max_hit = |st: &State| opts.max_count.is_some_and(|m| st.count >= m);
     let mut pos = 0;
     while pos < data.len() {
+        if max_hit(st) && st.after_left == 0 {
+            return true;
+        }
         // Without -v, go straight to the next line that holds the literal.
         // Without -v, go straight to the next line that may match: by its
         // literal, or by running the regex over many lines.
         let seek = match (&m.pre, &m.compiled) {
-            _ if opts.invert => None,
+            _ if opts.invert || ctx => None,
             (Some(f), _) => Some(f.find(data, pos).map(|s| (s, m.confirmed))),
             (None, Compiled::Regex(p)) if m.line_re => Some(p[0].find_line(data, pos)),
             _ => None,
@@ -744,7 +875,14 @@ fn search(
 
         let hit = sure || m.matches(line, opts, found && m.pre.is_some());
         if hit == opts.invert {
+            if st.after_left > 0 {
+                st.after_left -= 1;
+                put_line(st, name, show_name, opts, b'-', st.line_no, line);
+            }
             continue;
+        }
+        if max_hit(st) {
+            return true;
         }
         st.any = true;
         st.count += 1;
@@ -753,22 +891,51 @@ fn search(
             // Match found: exit immediately with success.
             io::exit(0);
         }
-        if opts.list_files {
+        if opts.list_files || opts.list_nonmatch {
             return true;
         }
         if opts.count_only {
             continue;
         }
-        if show_name {
-            st.out.put(name);
-            st.out.put(b":");
+        if opts.only_matching {
+            let mut from = 0;
+            while let Some((s, e)) = m.find_at(line, from, opts).filter(|_| !opts.invert) {
+                if e > s {
+                    put_line(st, name, show_name, opts, b':', st.line_no, &line[s..e]);
+                }
+                from = if e > s { e } else { s + 1 };
+                if from > line.len() {
+                    break;
+                }
+            }
+            continue;
         }
-        if opts.line_numbers {
-            st.out.num(st.line_no);
-            st.out.put(b":");
+        // Before-context: the lines just above, not yet written. With
+        // context the block is the whole input (see process_source).
+        let k = opts.before.min(st.line_no - 1 - st.last_out);
+        let mut s = start;
+        let mut above = Vec::new();
+        for _ in 0..k {
+            let e = s - 1;
+            s = data[..e]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            above.push((s, e));
         }
-        st.out.put(line);
-        st.out.put(b"\n");
+        for (n, &(s, e)) in above.iter().rev().enumerate() {
+            put_line(
+                st,
+                name,
+                show_name,
+                opts,
+                b'-',
+                st.line_no - k + n as u64,
+                &data[s..e],
+            );
+        }
+        put_line(st, name, show_name, opts, b':', st.line_no, line);
+        st.after_left = opts.after;
     }
 
     false
@@ -793,6 +960,8 @@ fn process_source(
         count: 0,
         line_no: 0,
         any: false,
+        last_out: 0,
+        after_left: 0,
     };
     let mut buf: Vec<u8> = Vec::with_capacity(BLOCK);
     let mut eof = false;
@@ -808,6 +977,10 @@ fn process_source(
         } else {
             eof = true;
         }
+        // Context lines may be far back: search the whole input at once.
+        if !eof && opts.before > 0 {
+            continue;
+        }
         let done = if eof {
             buf.len()
         } else {
@@ -821,14 +994,16 @@ fn process_source(
         }
         buf.drain(..done);
     }
-    if st.any {
+    // -L selects the files without a match.
+    let selected = st.any != opts.list_nonmatch;
+    if selected {
         *found_any = true;
     }
 
     let out = &mut st.out;
     if !opts.quiet {
-        if opts.list_files {
-            if st.any {
+        if opts.list_files || opts.list_nonmatch {
+            if selected {
                 out.put(name);
                 out.put(b"\n");
             }
@@ -843,7 +1018,47 @@ fn process_source(
     }
     out.flush();
 
-    st.any
+    selected
+}
+
+fn is_dir(p: &[u8], follow: bool) -> bool {
+    let mut st = io::stat_zeroed();
+    let r = if follow {
+        io::stat(p, &mut st)
+    } else {
+        io::lstat(p, &mut st)
+    };
+    r == 0 && (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+}
+
+/// -r: add the files under `dir` to `out` ("" is the current directory,
+/// whose files get no "./" prefix). Links to directories are not followed.
+fn walk(dir: &[u8], out: &mut Vec<Vec<u8>>) {
+    let d = io::opendir(if dir.is_empty() { b"." } else { dir });
+    if d.is_null() {
+        return;
+    }
+    loop {
+        let e = io::readdir(d);
+        if e.is_null() {
+            break;
+        }
+        let name = unsafe { io::cstr_to_slice((*e).d_name.as_ptr() as *const u8) };
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let mut p = dir.to_vec();
+        if !p.is_empty() && !p.ends_with(b"/") {
+            p.push(b'/');
+        }
+        p.extend_from_slice(name);
+        if is_dir(&p, false) {
+            walk(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+    io::closedir(d);
 }
 
 #[cfg(test)]
