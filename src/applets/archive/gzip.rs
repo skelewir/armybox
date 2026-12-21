@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 ///
 /// # Synopsis
 /// ```text
-/// gzip [-dkc] [FILE...]
+/// gzip [-cdkt] [FILE...]
 /// ```
 ///
 /// # Description
@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 /// - `-d`: Decompress
 /// - `-k`: Keep original file
 /// - `-c`: Write to stdout
+/// - `-t`: Test integrity
 ///
 /// # Exit Status
 /// - 0: Success
@@ -29,6 +30,7 @@ pub fn gzip(argc: i32, argv: *const *const u8) -> i32 {
     let mut decompress = false;
     let mut keep = false;
     let mut stdout_mode = false;
+    let mut test = false;
     let mut files: Vec<&[u8]> = Vec::new();
 
     for i in 1..argc {
@@ -39,6 +41,7 @@ pub fn gzip(argc: i32, argv: *const *const u8) -> i32 {
                         b'd' => decompress = true,
                         b'k' => keep = true,
                         b'c' => stdout_mode = true,
+                        b't' => test = true,
                         _ => {}
                     }
                 }
@@ -48,10 +51,15 @@ pub fn gzip(argc: i32, argv: *const *const u8) -> i32 {
         }
     }
 
+    // -t: decompress to nowhere
+    let out = if test { -1 } else { 1 };
+    decompress |= test;
+    stdout_mode |= test;
+
     if files.is_empty() {
         // Read from stdin, write to stdout
         if decompress {
-            gunzip_stream(0, 1)
+            gunzip_stream(0, out)
         } else {
             gzip_stream(0, 1)
         }
@@ -64,7 +72,7 @@ pub fn gzip(argc: i32, argv: *const *const u8) -> i32 {
                     return 1;
                 }
                 let result = if decompress {
-                    gunzip_stream(fd, 1)
+                    gunzip_stream(fd, out)
                 } else {
                     gzip_stream(fd, 1)
                 };
@@ -117,177 +125,105 @@ pub fn zcat(argc: i32, argv: *const *const u8) -> i32 {
 }
 
 fn gzip_stream(input_fd: i32, output_fd: i32) -> i32 {
-    // Read all input
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = io::read(input_fd, &mut buf);
-        if n <= 0 {
-            break;
-        }
-        data.extend_from_slice(&buf[..n as usize]);
-    }
-
-    // Compute CRC32
-    let crc = crc32(&data);
-    let size = data.len() as u32;
-
-    // Write gzip header
-    let header = [
-        0x1f, 0x8b, // Magic
-        0x08, // Compression method (deflate)
-        0x00, // Flags
-        0, 0, 0, 0,    // Mtime
-        0x00, // Extra flags
-        0xff, // OS (unknown)
-    ];
-    io::write_all(output_fd, &header);
-
-    // Write DEFLATE compressed data (using stored blocks for simplicity)
-    deflate_stored(&data, output_fd);
-
-    // Write CRC32 and original size
-    io::write_all(output_fd, &crc.to_le_bytes());
-    io::write_all(output_fd, &size.to_le_bytes());
-
+    io::write_all(output_fd, &gzip_bytes(&io::read_all(input_fd)));
     0
 }
 
-fn deflate_stored(data: &[u8], fd: i32) {
-    // Use stored blocks (no compression) - valid DEFLATE but not efficient
+/// Compress `data` into a whole gzip stream.
+pub(super) fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    // Header: magic, deflate, no flags, no mtime, no extra flags, OS unknown
+    let mut out = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+    deflate_stored(data, &mut out);
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn deflate_stored(data: &[u8], out: &mut Vec<u8>) {
+    // Stored blocks (no compression): valid DEFLATE but not efficient.
+    // Empty input still needs one (final) block.
     let mut offset = 0;
-    while offset < data.len() {
-        let remaining = data.len() - offset;
-        let block_size = remaining.min(65535);
-        let is_final = offset + block_size >= data.len();
-
-        // Block header: BFINAL (1 bit) + BTYPE=00 (2 bits) = stored block
-        let header_byte = if is_final { 0x01 } else { 0x00 };
-        io::write_all(fd, &[header_byte]);
-
-        // LEN and NLEN (little-endian)
-        let len = block_size as u16;
-        let nlen = !len;
-        io::write_all(fd, &len.to_le_bytes());
-        io::write_all(fd, &nlen.to_le_bytes());
-
-        // Data
-        io::write_all(fd, &data[offset..offset + block_size]);
-
-        offset += block_size;
+    loop {
+        let n = (data.len() - offset).min(65535);
+        let last = offset + n == data.len();
+        // BFINAL bit, BTYPE=00 (stored), then LEN and NLEN (little-endian)
+        out.push(last as u8);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + n]);
+        offset += n;
+        if last {
+            break;
+        }
     }
 }
 
+/// Decompress to `output_fd`; a negative fd only tests the data.
 fn gunzip_stream(input_fd: i32, output_fd: i32) -> i32 {
-    // Read gzip header
-    let mut header = [0u8; 10];
-    if io::read(input_fd, &mut header) != 10 {
-        io::write_str(2, b"gzip: truncated header\n");
-        return 1;
+    match gunzip_bytes(&io::read_all(input_fd)) {
+        Some(d) => {
+            if output_fd >= 0 {
+                io::write_all(output_fd, &d);
+            }
+            0
+        }
+        None => 1,
     }
+}
 
-    // Verify magic
-    if header[0] != 0x1f || header[1] != 0x8b {
-        io::write_str(2, b"gzip: not gzip format\n");
-        return 1;
+/// Decompress a whole gzip stream; errors go to stderr.
+pub(super) fn gunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let r = gunzip_parse(data);
+    if let Err(msg) = r {
+        io::write_str(2, msg);
     }
+    r.ok()
+}
 
-    // Verify compression method is deflate
-    if header[2] != 0x08 {
-        io::write_str(2, b"gzip: unsupported compression method\n");
-        return 1;
+fn gunzip_parse(data: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+    const TRUNC: &[u8] = b"gzip: truncated file\n";
+    const CRC: &[u8] = b"gunzip: invalid compressed data--crc error\n";
+    if data.len() < 10 {
+        return Err(b"gzip: truncated header\n");
     }
-
-    let flags = header[3];
+    if data[0] != 0x1f || data[1] != 0x8b {
+        return Err(b"gzip: not gzip format\n");
+    }
+    if data[2] != 0x08 {
+        return Err(b"gzip: unsupported compression method\n");
+    }
 
     // Skip optional fields
+    let flags = data[3];
+    let mut pos = 10;
     if flags & 0x04 != 0 {
         // FEXTRA
-        let mut len_buf = [0u8; 2];
-        io::read(input_fd, &mut len_buf);
-        let len = u16::from_le_bytes(len_buf) as usize;
-        let mut skip = vec![0u8; len];
-        io::read(input_fd, &mut skip);
+        let x = data.get(pos..pos + 2).ok_or(TRUNC)?;
+        pos += 2 + u16::from_le_bytes([x[0], x[1]]) as usize;
     }
-    if flags & 0x08 != 0 {
-        // FNAME - skip null-terminated string
-        let mut b = [0u8; 1];
-        loop {
-            io::read(input_fd, &mut b);
-            if b[0] == 0 {
-                break;
-            }
-        }
-    }
-    if flags & 0x10 != 0 {
-        // FCOMMENT - skip null-terminated string
-        let mut b = [0u8; 1];
-        loop {
-            io::read(input_fd, &mut b);
-            if b[0] == 0 {
-                break;
-            }
+    for f in [0x08, 0x10] {
+        // FNAME, FCOMMENT: null-terminated strings
+        if flags & f != 0 {
+            let s = data.get(pos..).ok_or(TRUNC)?;
+            pos += s.iter().position(|&b| b == 0).ok_or(TRUNC)? + 1;
         }
     }
     if flags & 0x02 != 0 {
         // FHCRC
-        let mut crc16 = [0u8; 2];
-        io::read(input_fd, &mut crc16);
+        pos += 2;
     }
 
-    // Read remaining compressed data
-    let mut compressed = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = io::read(input_fd, &mut buf);
-        if n <= 0 {
-            break;
-        }
-        compressed.extend_from_slice(&buf[..n as usize]);
+    // The last 8 bytes are CRC32 (LE) and ISIZE (LE)
+    if pos + 8 > data.len() {
+        return Err(TRUNC);
     }
-
-    // The last 8 bytes are CRC32 (LE) and ISIZE (LE); capture them before truncating
-    if compressed.len() < 8 {
-        io::write_str(2, b"gzip: truncated file\n");
-        return 1;
+    let t = data.len() - 8;
+    let out = inflate(&data[pos..t]).map_err(|_| CRC)?;
+    let le = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+    if crc32(&out) != le(t) || out.len() as u32 != le(t + 4) {
+        return Err(CRC);
     }
-
-    let trailer_start = compressed.len() - 8;
-    let expected_crc = u32::from_le_bytes([
-        compressed[trailer_start],
-        compressed[trailer_start + 1],
-        compressed[trailer_start + 2],
-        compressed[trailer_start + 3],
-    ]);
-    let expected_isize = u32::from_le_bytes([
-        compressed[trailer_start + 4],
-        compressed[trailer_start + 5],
-        compressed[trailer_start + 6],
-        compressed[trailer_start + 7],
-    ]);
-    compressed.truncate(trailer_start);
-
-    // Decompress DEFLATE data
-    let decompressed = match inflate(&compressed) {
-        Ok(d) => d,
-        Err(()) => {
-            io::write_str(2, b"gunzip: invalid compressed data--crc error\n");
-            return 1;
-        }
-    };
-
-    // Validate the gzip trailer (CRC32 + ISIZE) against the decompressed data
-    // before trusting it or handing it to the caller.
-    let actual_crc = crc32(&decompressed);
-    let actual_isize = decompressed.len() as u32;
-    if actual_crc != expected_crc || actual_isize != expected_isize {
-        io::write_str(2, b"gunzip: invalid compressed data--crc error\n");
-        return 1;
-    }
-
-    io::write_all(output_fd, &decompressed);
-
-    0
+    Ok(out)
 }
 
 fn gzip_file(path: &[u8], keep: bool) -> i32 {

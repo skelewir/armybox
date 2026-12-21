@@ -540,17 +540,22 @@ fn archives_and_sums() {
         "gzip -c a.txt | gunzip",
         "gzip a.txt",
         "gzip a.txt ; gunzip a.txt.gz",
-        "? gzip -c a.txt | gzip -t",
+        "gzip -c a.txt | gzip -t",
+        "gzip a.txt ; gzip -t a.txt.gz",
+        "gzip -k a.txt",
         "zcat <a.txt",
         "bzip2 -c a.txt | bunzip2",
         "bzip2 -c a.txt | bzcat",
+        // busybox-w32 cannot compress xz: its pipe gives nothing
         "? xz -c a.txt | unxz",
         "? xz -c a.txt | xzcat",
         "tar cf t.tar d ; tar tf t.tar",
-        "? tar cf t.tar d ; mkdir x ; tar xf t.tar -C x",
+        "tar cf t.tar d ; mkdir x ; tar xf t.tar -C x",
         "tar czf t.tgz d ; tar tzf t.tgz",
-        "? tar cf - a.txt | tar tf -",
-        "? tar cf - a.txt | tar xOf -",
+        "tar czf t.tgz d ; mkdir x ; tar xzf t.tgz -C x",
+        "tar -C d -cf t.tar x.txt ; tar tf t.tar",
+        "tar cf - a.txt | tar tf -",
+        "tar cf - a.txt | tar xOf -",
         "base64 a.txt",
         "base64 a.txt | base64 -d",
         "base32 a.txt",
@@ -628,13 +633,16 @@ fn cross_formats() {
     let pairs = [
         ("gzip -c a.txt", "gunzip -c", false),
         ("bzip2 -c a.txt", "bunzip2 -c", false),
-        ("xz -c a.txt", "unxz -c", true),
+        ("xz -c a.txt", "unxz -c", false),
         ("base64 a.txt", "base64 -d", false),
-        ("tar cf - a.txt", "tar xOf -", true),
+        ("tar cf - a.txt", "tar xOf -", false),
     ];
     let mut report = String::new();
     for (make, read, known) in pairs {
         for (w, r) in [(0, 1), (1, 0)] {
+            if w == 1 && make.starts_with("xz") {
+                continue; // busybox-w32 cannot compress xz
+            }
             let dir = fixture();
             let args = |s: &str| words(s).into_iter().map(|w| w.0).collect::<Vec<_>>();
             let (c1, made) = exec(&t[w], dir.path(), &args(make), Vec::new());
