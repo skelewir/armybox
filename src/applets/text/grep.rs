@@ -52,8 +52,11 @@ impl Opts {
 }
 
 // ===========================================================================
-// Fixed-string matching (`-F`)
+// Fast literal search
 // ===========================================================================
+//
+// As in ripgrep: search the whole buffer for a literal, starting with its
+// rarest byte, and look at a line only where that literal occurs.
 
 #[inline]
 fn to_lower(c: u8) -> u8 {
@@ -81,44 +84,292 @@ fn slice_eq_ci(a: &[u8], b: &[u8], ic: bool) -> bool {
     true
 }
 
-fn fixed_match(line: &[u8], pat: &[u8], opts: &Opts) -> bool {
-    if opts.whole_line {
-        return slice_eq_ci(line, pat, opts.ignore_case);
-    }
-    if pat.is_empty() {
-        return true;
-    }
-    if line.len() < pat.len() {
-        return false;
-    }
-    for i in 0..=(line.len() - pat.len()) {
-        if slice_eq_ci(&line[i..i + pat.len()], pat, opts.ignore_case) {
-            if opts.word {
-                let before = i == 0 || !is_word(line[i - 1]);
-                let after = i + pat.len() == line.len() || !is_word(line[i + pat.len()]);
-                if before && after {
-                    return true;
-                }
-            } else {
-                return true;
-            }
+/// Index of the first byte at or after `from` with `(b | mask) == val`.
+/// 32 bytes are tested at a time without branches, which the compiler
+/// turns into vector instructions.
+#[inline]
+fn scan(h: &[u8], from: usize, mask: u8, val: u8) -> Option<usize> {
+    let mut i = from;
+    while i + 32 <= h.len() {
+        let c: &[u8; 32] = h[i..i + 32].try_into().unwrap();
+        if c.iter().fold(false, |a, &b| a | ((b | mask) == val)) {
+            break;
         }
+        i += 32;
+    }
+    h.get(i..)?
+        .iter()
+        .position(|&b| (b | mask) == val)
+        .map(|p| i + p)
+}
+
+/// How common a byte is in usual text: lower is rarer.
+fn rank(b: u8) -> u8 {
+    match b {
+        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' | b'h' => 4,
+        b'a'..=b'z' => 3,
+        b'0'..=b'9' | b'.' | b',' | b'-' | b'_' | b'/' => 2,
+        b'A'..=b'Z' => 1,
+        _ => 0,
+    }
+}
+
+/// Bit i is set when a[i] and b[i] (i < 16) both match their probe.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn pair_bits(a: &[u8], b: &[u8], p: [(usize, u8, u8); 2]) -> u32 {
+    use core::arch::x86_64::*;
+    assert!(a.len() >= 16 && b.len() >= 16);
+    // SAFETY: SSE2 is part of x86_64; both reads are 16 bytes in bounds.
+    unsafe {
+        let hit = |s: &[u8], m: u8, v: u8| {
+            let x = _mm_loadu_si128(s.as_ptr() as *const __m128i);
+            _mm_cmpeq_epi8(
+                _mm_or_si128(x, _mm_set1_epi8(m as i8)),
+                _mm_set1_epi8(v as i8),
+            )
+        };
+        let both = _mm_and_si128(hit(a, p[0].1, p[0].2), hit(b, p[1].1, p[1].2));
+        _mm_movemask_epi8(both) as u32
+    }
+}
+
+/// Bit i is set when a[i] and b[i] (i < 16) both match their probe.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn pair_bits(a: &[u8], b: &[u8], p: [(usize, u8, u8); 2]) -> u32 {
+    (0..16).fold(0, |acc, i| {
+        acc | ((((a[i] | p[0].1) == p[0].2 && (b[i] | p[1].1) == p[1].2) as u32) << i)
+    })
+}
+
+/// A literal and two of its rarest bytes, as (offset, mask, value).
+struct Finder {
+    needle: Vec<u8>,
+    icase: bool,
+    probe: [(usize, u8, u8); 2],
+}
+
+impl Finder {
+    fn new(needle: Vec<u8>, icase: bool) -> Self {
+        let probe = |i: usize| {
+            let b = needle.get(i).copied().unwrap_or(0);
+            if icase && b.is_ascii_alphabetic() {
+                (i, 0x20, b | 0x20)
+            } else {
+                (i, 0, b)
+            }
+        };
+        let rank_at = |i: &usize| {
+            rank(if icase {
+                to_lower(needle[*i])
+            } else {
+                needle[*i]
+            })
+        };
+        let r1 = (0..needle.len()).min_by_key(rank_at).unwrap_or(0);
+        let r2 = (0..needle.len())
+            .filter(|&i| i != r1)
+            .min_by_key(rank_at)
+            .unwrap_or(r1);
+        Finder {
+            probe: [probe(r1), probe(r2)],
+            needle,
+            icase,
+        }
+    }
+
+    /// Start of the first occurrence at or after `from`. 32 start
+    /// positions are tested at a time on both probe bytes without branches,
+    /// which the compiler turns into vector instructions.
+    fn find(&self, h: &[u8], from: usize) -> Option<usize> {
+        let n = self.needle.len();
+        if n == 0 {
+            return Some(from);
+        }
+        let end = (h.len() + 1).checked_sub(n)?; // last start + 1
+        let [(o1, m1, v1), (o2, m2, v2)] = self.probe;
+        let at = |s: usize| {
+            (h[s + o1] | m1) == v1
+                && (h[s + o2] | m2) == v2
+                && slice_eq_ci(&h[s..s + n], &self.needle, self.icase)
+        };
+        let mut s = from;
+        while s + 16 <= end {
+            let mut bits = pair_bits(&h[s + o1..], &h[s + o2..], self.probe);
+            while bits != 0 {
+                let k = s + bits.trailing_zeros() as usize;
+                if slice_eq_ci(&h[k..k + n], &self.needle, self.icase) {
+                    return Some(k);
+                }
+                bits &= bits - 1;
+            }
+            s += 16;
+        }
+        (s..end).find(|&k| at(k))
+    }
+}
+
+fn fixed_match(line: &[u8], f: &Finder, opts: &Opts) -> bool {
+    if opts.whole_line {
+        return slice_eq_ci(line, &f.needle, opts.ignore_case);
+    }
+    let mut from = 0;
+    while let Some(i) = f.find(line, from) {
+        if !opts.word {
+            return true;
+        }
+        let end = i + f.needle.len();
+        if (i == 0 || !is_word(line[i - 1])) && (end == line.len() || !is_word(line[end])) {
+            return true;
+        }
+        if i >= line.len() {
+            break;
+        }
+        from = i + 1;
     }
     false
 }
 
-enum Compiled {
-    Regex(Vec<Regex>),
-    Fixed(Vec<Vec<u8>>),
+/// For a regex pattern: (the longest literal that every match must
+/// contain, whether the pattern is only that literal). None when the
+/// pattern has alternation.
+fn literal(p: &[u8], ere: bool) -> (Option<Vec<u8>>, bool) {
+    let esc_lit: &[u8] = if ere {
+        b".[]\\*^$/+?(){}|"
+    } else {
+        b".[]\\*^$/"
+    };
+    let mut best: Vec<u8> = Vec::new();
+    let mut run: Vec<u8> = Vec::new();
+    let mut pure = true;
+    let mut depth = 0usize;
+    let mut i = 0;
+    let end_run = |run: &mut Vec<u8>, best: &mut Vec<u8>| {
+        if run.len() > best.len() {
+            core::mem::swap(run, best);
+        }
+        run.clear();
+    };
+    // Drop the last character (a quantifier makes it optional).
+    let pop_char = |run: &mut Vec<u8>| {
+        while run.last().is_some_and(|&b| b & 0xC0 == 0x80) {
+            run.pop();
+        }
+        run.pop();
+    };
+    while i < p.len() {
+        let c = p[i];
+        let lit = match c {
+            b'\\' if i + 1 < p.len() => {
+                i += 1;
+                let e = p[i];
+                if !ere && e == b'|' {
+                    return (None, false);
+                }
+                if !ere && (e == b'(' || e == b')') {
+                    depth = if e == b'(' {
+                        depth + 1
+                    } else {
+                        depth.saturating_sub(1)
+                    };
+                }
+                if !ere && e == b'{' {
+                    pop_char(&mut run);
+                    while i + 1 < p.len() && !(p[i] == b'\\' && p[i + 1] == b'}') {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if esc_lit.contains(&e) { Some(e) } else { None }
+            }
+            b'|' if ere => return (None, false),
+            b'(' if ere => {
+                depth += 1;
+                None
+            }
+            b')' if ere => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            b'*' => {
+                pop_char(&mut run);
+                None
+            }
+            b'+' | b'?' if ere => {
+                pop_char(&mut run);
+                None
+            }
+            b'{' if ere => {
+                pop_char(&mut run);
+                while i < p.len() && p[i] != b'}' {
+                    i += 1;
+                }
+                None
+            }
+            b'[' => {
+                // Skip the bracket expression: "]" first is a member.
+                i += 1;
+                if p.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                if p.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                while i < p.len() && p[i] != b']' {
+                    if p[i] == b'[' && matches!(p.get(i + 1), Some(b':' | b'.' | b'=')) {
+                        let t = p[i + 1];
+                        i += 2;
+                        while i + 1 < p.len() && !(p[i] == t && p[i + 1] == b']') {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                None
+            }
+            b'.' | b'^' | b'$' | b'\\' => None,
+            _ => Some(c),
+        };
+        match lit {
+            Some(b) if depth == 0 => run.push(b),
+            _ => {
+                pure = false;
+                end_run(&mut run, &mut best);
+            }
+        }
+        i += 1;
+    }
+    end_run(&mut run, &mut best);
+    (if best.is_empty() { None } else { Some(best) }, pure)
 }
 
-impl Compiled {
+enum Compiled {
+    Regex(Vec<Regex>),
+    Fixed(Vec<Finder>),
+}
+
+struct Matcher {
+    compiled: Compiled,
+    /// A literal that every matching line contains (one pattern only).
+    pre: Option<Finder>,
+    /// A hit of `pre` is already a match (a lone fixed string).
+    confirmed: bool,
+}
+
+impl Matcher {
     fn matches(&self, line: &[u8], opts: &Opts) -> bool {
-        match self {
-            Compiled::Regex(progs) => progs
-                .iter()
-                .any(|p| p.is_match(line, opts.whole_line, opts.word)),
-            Compiled::Fixed(pats) => pats.iter().any(|p| fixed_match(line, p, opts)),
+        match &self.compiled {
+            Compiled::Regex(progs) => {
+                if self.pre.as_ref().is_some_and(|f| f.find(line, 0).is_none()) {
+                    return false;
+                }
+                progs
+                    .iter()
+                    .any(|p| p.is_match(line, opts.whole_line, opts.word))
+            }
+            Compiled::Fixed(pats) => pats.iter().any(|f| fixed_match(line, f, opts)),
         }
     }
 }
@@ -146,28 +397,6 @@ fn split_patterns(blob: &[u8], out: &mut Vec<Vec<u8>>) {
     // If blob is empty, treat as a single empty pattern (matches everything).
     if len == 0 {
         out.push(Vec::new());
-    }
-}
-
-// ===========================================================================
-// Line iteration over a byte buffer (no fixed line buffer)
-// ===========================================================================
-
-/// Call `f(line_bytes)` for each line in `data`. A trailing newline does not
-/// yield an empty final line.
-fn for_each_line<F: FnMut(&[u8])>(data: &[u8], mut f: F) {
-    let mut start = 0;
-    let len = data.len();
-    let mut i = 0;
-    while i < len {
-        if data[i] == b'\n' {
-            f(&data[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < len {
-        f(&data[start..len]);
     }
 }
 
@@ -300,9 +529,21 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
         split_patterns(pat, &mut patterns);
     }
 
-    // Compile patterns.
+    // Compile patterns. A pattern without special characters is a fixed
+    // string. One pattern also gets a prefilter: a literal that every
+    // matching line contains.
+    let lits: Vec<_> = patterns.iter().map(|p| literal(p, opts.ere)).collect();
+    let icase = opts.ignore_case;
     let compiled = if opts.fixed {
-        Compiled::Fixed(patterns)
+        Compiled::Fixed(
+            patterns
+                .into_iter()
+                .map(|p| Finder::new(p, icase))
+                .collect(),
+        )
+    } else if lits.iter().all(|l| l.1) {
+        let pats = lits.iter().map(|l| l.0.clone().unwrap_or_default());
+        Compiled::Fixed(pats.map(|p| Finder::new(p, icase)).collect())
     } else {
         let mut progs = Vec::with_capacity(patterns.len());
         let syntax = Syntax {
@@ -321,6 +562,19 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
         }
         Compiled::Regex(progs)
     };
+    let pre = match (&compiled, lits.as_slice()) {
+        (Compiled::Fixed(f), _) if f.len() == 1 && !f[0].needle.is_empty() => {
+            Some(Finder::new(f[0].needle.clone(), icase))
+        }
+        (Compiled::Regex(_), [(Some(l), _)]) => Some(Finder::new(l.clone(), icase)),
+        _ => None,
+    };
+    let confirmed = matches!(&compiled, Compiled::Fixed(_)) && !opts.word && !opts.whole_line;
+    let compiled = Matcher {
+        compiled,
+        pre,
+        confirmed,
+    };
 
     let files = operands;
     let multiple_files = files.len() > 1;
@@ -330,9 +584,8 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
 
     if files.is_empty() {
         // stdin
-        let data = io::read_all(0);
         let r = process_source(
-            &data,
+            0,
             b"(standard input)",
             show_name,
             &compiled,
@@ -359,12 +612,11 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
                 had_error = true;
                 continue;
             }
-            let data = io::read_all(fd);
+            let name: &[u8] = if is_stdin { b"(standard input)" } else { f };
+            let r = process_source(fd, name, show_name, &compiled, &opts, &mut found_any);
             if fd != 0 {
                 io::close(fd);
             }
-            let name: &[u8] = if is_stdin { b"(standard input)" } else { f };
-            let r = process_source(&data, name, show_name, &compiled, &opts, &mut found_any);
             if r {
                 found_any = true;
             }
@@ -380,69 +632,185 @@ fn grep_main(argc: i32, argv: *const *const u8, default_ere: bool, default_fixed
     }
 }
 
-/// Process one input source. Returns true if any line was selected.
-///
-/// Handles -q (immediate exit), -l, -c and normal line output.
-fn process_source(
+/// Buffered standard output.
+struct Out(Vec<u8>);
+
+impl Out {
+    fn put(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+        if self.0.len() >= 1 << 16 {
+            self.flush();
+        }
+    }
+
+    fn num(&mut self, n: u64) {
+        let mut buf = [0u8; 20];
+        self.put(crate::sys::format_u64(n, &mut buf));
+    }
+
+    fn flush(&mut self) {
+        io::write_all(1, &self.0);
+        self.0.clear();
+    }
+}
+
+fn count_nl(data: &[u8]) -> u64 {
+    data.iter().filter(|&&b| b == b'\n').count() as u64
+}
+
+/// End of the line that holds `from` (the index of its newline, or the end).
+fn line_end(data: &[u8], from: usize) -> usize {
+    scan(data, from, 0, b'\n').unwrap_or(data.len())
+}
+
+/// Counters and output of one input source.
+struct State {
+    out: Out,
+    count: u64,
+    line_no: u64,
+    any: bool,
+}
+
+/// Search the lines in `data`. Returns true when -l can stop reading.
+fn search(
     data: &[u8],
+    m: &Matcher,
+    opts: &Opts,
     name: &[u8],
     show_name: bool,
-    compiled: &Compiled,
-    opts: &Opts,
-    found_any: &mut bool,
+    st: &mut State,
 ) -> bool {
-    let mut count: u64 = 0;
-    let mut line_no: u64 = 0;
-    let mut any = false;
+    let mut pos = 0;
+    while pos < data.len() {
+        // Without -v, go straight to the next line that holds the literal.
+        let pre = m.pre.as_ref().filter(|_| !opts.invert);
+        let start = match pre {
+            Some(f) => {
+                let Some(s) = f.find(data, pos) else {
+                    if opts.line_numbers {
+                        st.line_no += count_nl(&data[pos..]);
+                    }
+                    break;
+                };
+                let skip = &data[pos..s];
+                let ls = skip
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(pos, |i| pos + i + 1);
+                if opts.line_numbers {
+                    st.line_no += count_nl(&data[pos..ls]);
+                }
+                ls
+            }
+            None => pos,
+        };
+        let end = line_end(data, start);
+        let line = &data[start..end];
+        st.line_no += 1;
+        pos = end + 1;
 
-    for_each_line(data, |line| {
-        line_no += 1;
-        let selected = compiled.matches(line, opts) != opts.invert;
-        if !selected {
-            return;
+        let hit = (pre.is_some() && m.confirmed) || m.matches(line, opts);
+        if hit == opts.invert {
+            continue;
         }
-        any = true;
-        *found_any = true;
-        count += 1;
+        st.any = true;
+        st.count += 1;
 
         if opts.quiet {
             // Match found: exit immediately with success.
             io::exit(0);
         }
-        if opts.list_files || opts.count_only {
-            // Output deferred until after the loop.
-            return;
+        if opts.list_files {
+            return true;
         }
-        // Normal line output.
+        if opts.count_only {
+            continue;
+        }
         if show_name {
-            io::write_all(1, name);
-            io::write_str(1, b":");
+            st.out.put(name);
+            st.out.put(b":");
         }
         if opts.line_numbers {
-            io::write_num(1, line_no);
-            io::write_str(1, b":");
+            st.out.num(st.line_no);
+            st.out.put(b":");
         }
-        io::write_all(1, line);
-        io::write_str(1, b"\n");
-    });
+        st.out.put(line);
+        st.out.put(b"\n");
+    }
 
+    false
+}
+
+/// Process one input source. Returns true if any line was selected.
+///
+/// Reads in blocks (as ripgrep does): the complete lines of each block are
+/// searched and the last partial line moves to the next block.
+/// Handles -q (immediate exit), -l, -c and normal line output.
+fn process_source(
+    fd: i32,
+    name: &[u8],
+    show_name: bool,
+    m: &Matcher,
+    opts: &Opts,
+    found_any: &mut bool,
+) -> bool {
+    const BLOCK: usize = 1 << 18;
+    let mut st = State {
+        out: Out(Vec::new()),
+        count: 0,
+        line_no: 0,
+        any: false,
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(BLOCK);
+    let mut eof = false;
+    while !eof {
+        // Grow the buffer only when one line does not fit.
+        if buf.capacity() - buf.len() < BLOCK / 4 {
+            buf.reserve(BLOCK);
+        }
+        let spare = buf.spare_capacity_mut();
+        let n = unsafe { libc::read(fd, spare.as_mut_ptr() as *mut libc::c_void, spare.len()) };
+        if n > 0 {
+            unsafe { buf.set_len(buf.len() + n as usize) };
+        } else {
+            eof = true;
+        }
+        let done = if eof {
+            buf.len()
+        } else {
+            match buf.iter().rposition(|&b| b == b'\n') {
+                Some(i) => i + 1,
+                None => continue,
+            }
+        };
+        if search(&buf[..done], m, opts, name, show_name, &mut st) {
+            break;
+        }
+        buf.drain(..done);
+    }
+    if st.any {
+        *found_any = true;
+    }
+
+    let out = &mut st.out;
     if !opts.quiet {
         if opts.list_files {
-            if any {
-                io::write_all(1, name);
-                io::write_str(1, b"\n");
+            if st.any {
+                out.put(name);
+                out.put(b"\n");
             }
         } else if opts.count_only {
             if show_name {
-                io::write_all(1, name);
-                io::write_str(1, b":");
+                out.put(name);
+                out.put(b":");
             }
-            io::write_num(1, count);
-            io::write_str(1, b"\n");
+            out.num(st.count);
+            out.put(b"\n");
         }
     }
+    out.flush();
 
-    any
+    st.any
 }
 
 #[cfg(test)]

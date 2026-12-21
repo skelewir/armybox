@@ -145,15 +145,16 @@ pub fn read(fd: i32, buf: &mut [u8]) -> isize {
 /// Read entire file into Vec
 #[cfg(feature = "alloc")]
 pub fn read_all(fd: i32) -> Vec<u8> {
-    let mut result = Vec::new();
-    let mut buf = [0u8; 4096];
-
+    let mut result: Vec<u8> = Vec::new();
+    // Read straight into the spare capacity: no copy, few large reads.
     loop {
-        let n = read(fd, &mut buf);
+        result.reserve(1 << 16);
+        let spare = result.spare_capacity_mut();
+        let n = unsafe { libc::read(fd, spare.as_mut_ptr() as *mut libc::c_void, spare.len()) };
         if n <= 0 {
             break;
         }
-        result.extend_from_slice(&buf[..n as usize]);
+        unsafe { result.set_len(result.len() + n as usize) };
     }
 
     result
