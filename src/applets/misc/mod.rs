@@ -96,7 +96,7 @@ pub use hash::{
 #[cfg(feature = "help")]
 pub use help::help;
 #[cfg(feature = "hexdump")]
-pub use hexdump::{hexdump, od};
+pub use hexdump::{hd, hexdump, od, xxd};
 #[cfg(feature = "iconv")]
 pub use iconv::iconv;
 #[cfg(feature = "memeater")]

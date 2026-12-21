@@ -14,25 +14,46 @@ fn is_blank(c: u8) -> bool {
 }
 
 #[inline]
-fn to_lower(c: u8) -> u8 {
-    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
-}
-
-#[inline]
 fn imin(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
 }
 
-/// A `-k` key definition: start/end fields (1-based) and optional character
-/// offsets within those fields (1-based; 0 means unspecified).
+// Ordering flags of a key (or global options).
+const NUM: u8 = 1; // -n
+const GEN: u8 = 2; // -g
+const REV: u8 = 4; // -r
+const FOLD: u8 = 8; // -f
+const DICT: u8 = 16; // -d
+const PRINT: u8 = 32; // -i
+const BLANK_START: u8 = 64; // -b at the key start
+const BLANK_END: u8 = 128; // -b at the key end
+
+/// A `-k` key definition: start/end fields (1-based), optional character
+/// offsets within those fields (1-based; 0 means unspecified) and modifiers.
 struct KeyDef {
     start_field: usize,
     start_char: usize,
     end_field: usize,
     end_char: usize,
+    flags: u8,
 }
 
-fn parse_pos(s: &[u8]) -> (usize, usize) {
+/// Flag bits of the option or modifier letter `c` (`b` as `blank`), 0 if unknown.
+fn flag(c: u8, blank: u8) -> u8 {
+    match c {
+        b'n' => NUM,
+        b'g' => GEN,
+        b'r' => REV,
+        b'f' => FOLD,
+        b'd' => DICT,
+        b'i' => PRINT,
+        b'b' => blank,
+        _ => 0,
+    }
+}
+
+/// Parse `field[.char][modifiers]`; returns field, char and modifier flags.
+fn parse_pos(s: &[u8], blank: u8) -> (usize, usize, u8) {
     let mut i = 0;
     let mut f: usize = 0;
     while i < s.len() && s[i].is_ascii_digit() {
@@ -47,7 +68,12 @@ fn parse_pos(s: &[u8]) -> (usize, usize) {
             i += 1;
         }
     }
-    (f, c)
+    let mut flags = 0;
+    while i < s.len() {
+        flags |= flag(s[i], blank);
+        i += 1;
+    }
+    (f, c, flags)
 }
 
 fn parse_keydef(s: &[u8]) -> KeyDef {
@@ -58,17 +84,18 @@ fn parse_keydef(s: &[u8]) -> KeyDef {
             break;
         }
     }
-    let (sf, sc) = parse_pos(&s[..comma]);
-    let (ef, ec) = if comma < s.len() {
-        parse_pos(&s[comma + 1..])
+    let (sf, sc, sflags) = parse_pos(&s[..comma], BLANK_START);
+    let (ef, ec, eflags) = if comma < s.len() {
+        parse_pos(&s[comma + 1..], BLANK_END)
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
     KeyDef {
         start_field: if sf == 0 { 1 } else { sf },
         start_char: sc,
         end_field: ef,
         end_char: ec,
+        flags: sflags | eflags,
     }
 }
 
@@ -117,9 +144,9 @@ fn field_end(line: &[u8], field: usize, sep: Option<u8>) -> usize {
     }
 }
 
-/// Parse a POSIX numeric prefix: leading blanks, optional sign, digits and an
-/// optional decimal fraction. Non-numeric input yields 0.
-fn parse_num(s: &[u8]) -> f64 {
+/// Parse a numeric prefix: leading blanks, optional sign, digits, an optional
+/// decimal fraction and (with `exp`, for -g) an exponent. None if no digits.
+fn parse_num(s: &[u8], exp: bool) -> Option<f64> {
     let mut i = 0;
     while i < s.len() && is_blank(s[i]) {
         i += 1;
@@ -148,38 +175,72 @@ fn parse_num(s: &[u8]) -> f64 {
             any = true;
         }
     }
-    if any { sign * val } else { 0.0 }
-}
-
-fn num_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    let x = parse_num(a);
-    let y = parse_num(b);
-    x.partial_cmp(&y).unwrap_or(Ordering::Equal)
-}
-
-fn fold_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    let n = imin(a.len(), b.len());
-    let mut i = 0;
-    while i < n {
-        let ca = to_lower(a[i]);
-        let cb = to_lower(b[i]);
-        if ca != cb {
-            return ca.cmp(&cb);
-        }
-        i += 1;
+    if !any {
+        return None;
     }
-    a.len().cmp(&b.len())
+    if exp && i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        i += 1;
+        let neg = i < s.len() && s[i] == b'-';
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            i += 1;
+        }
+        let mut e = 0;
+        while i < s.len() && s[i].is_ascii_digit() && e < 400 {
+            e = e * 10 + (s[i] - b'0') as i32;
+            i += 1;
+        }
+        for _ in 0..e {
+            if neg { val /= 10.0 } else { val *= 10.0 }
+        }
+    }
+    Some(sign * val)
+}
+
+/// -n: non-numbers are 0; -g: non-numbers sort before numbers.
+fn num_cmp(a: &[u8], b: &[u8], general: bool) -> Ordering {
+    match (parse_num(a, general), parse_num(b, general)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        (x, y) if general => x.is_some().cmp(&y.is_some()),
+        (x, y) => {
+            let (x, y) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+            x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+        }
+    }
+}
+
+/// Text comparison with the -d, -i and -f flags.
+fn text_cmp(a: &[u8], b: &[u8], flags: u8) -> Ordering {
+    if flags & (DICT | PRINT | FOLD) == 0 {
+        return a.cmp(b);
+    }
+    let keep = |c: &u8| {
+        (flags & DICT == 0 || c.is_ascii_alphanumeric() || is_blank(*c))
+            && (flags & PRINT == 0 || (0x20..0x7f).contains(c))
+    };
+    let fold = |c: u8| {
+        if flags & FOLD != 0 {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        }
+    };
+    let ka = a.iter().copied().filter(keep).map(fold);
+    ka.cmp(b.iter().copied().filter(keep).map(fold))
 }
 
 fn print_usage() {
     io::write_str(
         1,
-        b"Usage: sort [-cmnrufb] [-o output] [-t char] [-k keydef] [file...]\n",
+        b"Usage: sort [-bcdfgimnrsu] [-o output] [-t char] [-k keydef]... [file...]\n",
     );
     io::write_str(1, b"Sort, merge, or sequence check text files.\n\n");
     io::write_str(
         1,
         b"  -n            compare according to string numerical value\n",
+    );
+    io::write_str(
+        1,
+        b"  -g            compare according to general numerical value\n",
     );
     io::write_str(1, b"  -r            reverse the result of comparisons\n");
     io::write_str(
@@ -188,6 +249,12 @@ fn print_usage() {
     );
     io::write_str(1, b"  -b            ignore leading blanks\n");
     io::write_str(1, b"  -f            fold lowercase to uppercase\n");
+    io::write_str(
+        1,
+        b"  -d            consider only blanks and alphanumerics\n",
+    );
+    io::write_str(1, b"  -i            consider only printable characters\n");
+    io::write_str(1, b"  -s            stable: no last-resort comparison\n");
     io::write_str(
         1,
         b"  -c            check whether input is already sorted\n",
@@ -202,7 +269,7 @@ fn print_usage() {
 ///
 /// # Synopsis
 /// ```text
-/// sort [-cmnrufb] [-o output] [-t char] [-k keydef] [file...]
+/// sort [-bcdfgimnrsu] [-o output] [-t char] [-k keydef]... [file...]
 /// ```
 ///
 /// # Description
@@ -210,12 +277,15 @@ fn print_usage() {
 ///
 /// # Options
 /// - `-n`: Compare according to string numerical value
+/// - `-g`: Compare according to general numerical value (exponents)
+/// - `-d`, `-i`: Consider only blanks and alphanumerics / printable characters
+/// - `-s`: Stable sort: no last-resort whole-line comparison
 /// - `-r`: Reverse the result of comparisons
 /// - `-u`: Output only the first of an equal run
 /// - `-b`: Ignore leading blanks
 /// - `-f`: Fold lowercase to uppercase (case-insensitive)
 /// - `-c`: Check whether the input is already sorted
-/// - `-k`: Sort key definition
+/// - `-k`: Sort key definition (repeatable; modifiers `bdfgnir`)
 /// - `-t`: Field separator character
 /// - `-o`: Write output to the given file
 ///
@@ -227,14 +297,12 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
     {
         use alloc::vec::Vec;
 
-        let mut reverse = false;
-        let mut numeric = false;
+        let mut gflags: u8 = 0;
         let mut unique = false;
-        let mut ignore_blanks = false;
-        let mut fold = false;
+        let mut stable = false;
         let mut check = false;
         let mut sep: Option<u8> = None;
-        let mut keydef: Option<KeyDef> = None;
+        let mut keys: Vec<KeyDef> = Vec::new();
         let mut output: Option<&[u8]> = None;
         let mut files: Vec<&[u8]> = Vec::new();
 
@@ -261,13 +329,10 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
                 let mut j = 1;
                 while j < arg.len() {
                     match arg[j] {
-                        b'r' => reverse = true,
-                        b'n' => numeric = true,
                         b'u' => unique = true,
-                        b'b' => ignore_blanks = true,
-                        b'f' => fold = true,
                         b'c' | b'C' => check = true,
-                        b'm' | b's' => {} // merge / stable: sort is already stable
+                        b's' => stable = true,
+                        b'm' => {} // merge: sorting merges too
                         b'o' => {
                             let rest = &arg[j + 1..];
                             if !rest.is_empty() {
@@ -286,7 +351,7 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
                                 i += 1;
                                 unsafe { get_arg(argv, i) }.unwrap_or(b"")
                             };
-                            keydef = Some(parse_keydef(kd));
+                            keys.push(parse_keydef(kd));
                             break;
                         }
                         b't' => {
@@ -302,7 +367,7 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
                             }
                             break;
                         }
-                        _ => {}
+                        c => gflags |= flag(c, BLANK_START | BLANK_END),
                     }
                     j += 1;
                 }
@@ -346,57 +411,69 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
             lines.extend_from_slice(&parts);
         }
 
+        // A key without modifiers takes the global options; no -k: whole line.
+        if keys.is_empty() {
+            keys.push(parse_keydef(b""));
+        }
+        for k in keys.iter_mut() {
+            if k.flags == 0 {
+                k.flags = gflags;
+            }
+        }
+
         // Extract the comparison key range [start, end) for a line.
-        let keyrange = |line: &[u8]| -> (usize, usize) {
-            match &keydef {
-                None => {
-                    let mut s = 0;
-                    if ignore_blanks {
-                        while s < line.len() && is_blank(line[s]) {
-                            s += 1;
-                        }
-                    }
-                    (s, line.len())
-                }
-                Some(k) => {
-                    let mut s = field_start(line, k.start_field - 1, sep);
-                    if ignore_blanks {
-                        while s < line.len() && is_blank(line[s]) {
-                            s += 1;
-                        }
-                    }
-                    if k.start_char > 1 {
-                        s = imin(line.len(), s + (k.start_char - 1));
-                    }
-                    let e = if k.end_field == 0 {
-                        line.len()
-                    } else if k.end_char == 0 {
-                        field_end(line, k.end_field, sep)
-                    } else {
-                        let mut base = field_start(line, k.end_field - 1, sep);
-                        if ignore_blanks {
-                            while base < line.len() && is_blank(line[base]) {
-                                base += 1;
-                            }
-                        }
-                        imin(line.len(), base + k.end_char)
-                    };
-                    (s, if e < s { s } else { e })
+        let keyrange = |k: &KeyDef, line: &[u8]| -> (usize, usize) {
+            let mut s = field_start(line, k.start_field - 1, sep);
+            if k.flags & BLANK_START != 0 {
+                while s < line.len() && is_blank(line[s]) {
+                    s += 1;
                 }
             }
+            if k.start_char > 1 {
+                s = imin(line.len(), s + (k.start_char - 1));
+            }
+            let e = if k.end_field == 0 {
+                line.len()
+            } else if k.end_char == 0 {
+                field_end(line, k.end_field, sep)
+            } else {
+                let mut base = field_start(line, k.end_field - 1, sep);
+                if k.flags & BLANK_END != 0 {
+                    while base < line.len() && is_blank(line[base]) {
+                        base += 1;
+                    }
+                }
+                imin(line.len(), base + k.end_char)
+            };
+            (s, if e < s { s } else { e })
         };
 
+        // Compare by each key; on a tie, compare whole lines (POSIX) unless
+        // -s or -u. Only the global -r reverses that last resort.
         let cmp = |a: &[u8], b: &[u8]| -> Ordering {
-            let (as_, ae) = keyrange(a);
-            let (bs, be) = keyrange(b);
-            let ka = &a[as_..ae];
-            let kb = &b[bs..be];
-            if numeric {
-                num_cmp(ka, kb)
-            } else if fold {
-                fold_cmp(ka, kb)
+            for k in &keys {
+                let (as_, ae) = keyrange(k, a);
+                let (bs, be) = keyrange(k, b);
+                let (ka, kb) = (&a[as_..ae], &b[bs..be]);
+                let ord = if k.flags & (NUM | GEN) != 0 {
+                    num_cmp(ka, kb, k.flags & GEN != 0)
+                } else {
+                    text_cmp(ka, kb, k.flags)
+                };
+                if ord != Ordering::Equal {
+                    return if k.flags & REV != 0 {
+                        ord.reverse()
+                    } else {
+                        ord
+                    };
+                }
+            }
+            if stable || unique {
+                Ordering::Equal
+            } else if gflags & REV != 0 {
+                b.cmp(a)
             } else {
-                ka.cmp(kb)
+                a.cmp(b)
             }
         };
 
@@ -404,12 +481,7 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
         if check {
             for w in 1..lines.len() {
                 let ord = cmp(lines[w - 1], lines[w]);
-                let bad = if reverse {
-                    ord == Ordering::Less
-                } else {
-                    ord == Ordering::Greater
-                };
-                if bad {
+                if ord == Ordering::Greater || (unique && ord == Ordering::Equal) {
                     io::write_str(2, b"sort: input not sorted\n");
                     return 1;
                 }
@@ -417,13 +489,8 @@ pub fn sort(argc: i32, argv: *const *const u8) -> i32 {
             return 0;
         }
 
-        // Apply reverse in the comparator (a stable sort) so lines with equal
-        // keys keep their original relative order, matching GNU sort -r.
-        if reverse {
-            lines.sort_by(|a, b| cmp(*b, *a));
-        } else {
-            lines.sort_by(|a, b| cmp(*a, *b));
-        }
+        // A stable sort: with -s, lines with equal keys keep their input order.
+        lines.sort_by(|a, b| cmp(a, b));
 
         if unique {
             lines.dedup_by(|a, b| cmp(*a, *b) == Ordering::Equal);
