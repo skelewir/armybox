@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 /// tsort - topological sort (POSIX compliant)
 ///
 /// POSIX: Reads pairs of strings from stdin or file, outputs topological order.
-/// Each pair "a b" means "a" depends on "b" (b must come before a).
+/// Each pair "a b" means "a" must come before "b".
 /// Detects cycles and reports them to stderr.
 ///
 /// # Synopsis
@@ -57,66 +57,28 @@ pub fn tsort(argc: i32, argv: *const *const u8) -> i32 {
     let mut edges: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new(); // node -> predecessors
     let mut successors: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new(); // node -> what depends on it
 
-    let mut i = 0;
-    while i < content.len() {
-        // Skip whitespace
-        while i < content.len()
-            && (content[i] == b' '
-                || content[i] == b'\t'
-                || content[i] == b'\n'
-                || content[i] == b'\r')
-        {
-            i += 1;
+    // POSIX: the input is pairs of blank-separated tokens (across lines);
+    // the pair "a b" puts a before b.
+    let words: Vec<&[u8]> = content
+        .split(|c| c.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !words.len().is_multiple_of(2) {
+        io::write_str(2, b"tsort: odd input\n");
+        return 1;
+    }
+    for pair in words.chunks(2) {
+        for w in pair {
+            nodes.insert(w.to_vec());
+            edges.entry(w.to_vec()).or_default();
+            successors.entry(w.to_vec()).or_default();
         }
-        if i >= content.len() {
-            break;
-        }
-
-        // Read first word
-        let start1 = i;
-        while i < content.len() && content[i] != b' ' && content[i] != b'\t' && content[i] != b'\n'
-        {
-            i += 1;
-        }
-        let word1: Vec<u8> = content[start1..i].to_vec();
-
-        // Skip whitespace between words
-        while i < content.len() && (content[i] == b' ' || content[i] == b'\t') {
-            i += 1;
-        }
-
-        // Read second word (if present on same line)
-        let start2 = i;
-        while i < content.len() && content[i] != b' ' && content[i] != b'\t' && content[i] != b'\n'
-        {
-            i += 1;
-        }
-        let word2: Vec<u8> = content[start2..i].to_vec();
-
-        // Add nodes
-        if !word1.is_empty() {
-            nodes.insert(word1.clone());
-            if !edges.contains_key(&word1) {
-                edges.insert(word1.clone(), BTreeSet::new());
-            }
-            if !successors.contains_key(&word1) {
-                successors.insert(word1.clone(), BTreeSet::new());
-            }
-        }
-        if !word2.is_empty() {
-            nodes.insert(word2.clone());
-            if !edges.contains_key(&word2) {
-                edges.insert(word2.clone(), BTreeSet::new());
-            }
-            if !successors.contains_key(&word2) {
-                successors.insert(word2.clone(), BTreeSet::new());
-            }
-        }
-
-        // Add edge: word1 depends on word2 (word2 must come before word1)
-        if !word1.is_empty() && !word2.is_empty() && word1 != word2 {
-            edges.get_mut(&word1).unwrap().insert(word2.clone());
-            successors.get_mut(&word2).unwrap().insert(word1.clone());
+        if pair[0] != pair[1] {
+            edges.get_mut(pair[1]).unwrap().insert(pair[0].to_vec());
+            successors
+                .get_mut(pair[0])
+                .unwrap()
+                .insert(pair[1].to_vec());
         }
     }
 
