@@ -9,17 +9,22 @@ use crate::io;
 ///
 /// # Synopsis
 /// ```text
-/// unix2dos file...
+/// unix2dos [file...]
 /// ```
 ///
 /// # Description
 /// Convert Unix line endings (LF) to DOS/Windows line endings (CRLF).
-/// Files are modified in place.
+/// Files are modified in place; with no file, convert stdin to stdout.
 ///
 /// # Exit Status
 /// - 0: Success
 /// - >0: An error occurred
 pub fn unix2dos(argc: i32, argv: *const *const u8) -> i32 {
+    #[cfg(feature = "alloc")]
+    if (1..argc).all(|i| unsafe { get_arg(argv, i) }.is_some_and(|p| p.first() == Some(&b'-'))) {
+        io::write_all(1, &convert(&io::read_all(0)));
+        return 0;
+    }
     for i in 1..argc {
         if let Some(path) = unsafe { get_arg(argv, i) } {
             if path.len() > 0 && path[0] != b'-' {
@@ -38,19 +43,28 @@ pub fn unix2dos(argc: i32, argv: *const *const u8) -> i32 {
                         continue;
                     }
 
-                    for &c in &content {
-                        if c == b'\n' {
-                            io::write_str(fd, b"\r\n");
-                        } else if c != b'\r' {
-                            io::write_all(fd, &[c]);
-                        }
-                    }
+                    io::write_all(fd, &convert(&content));
                     io::close(fd);
                 }
             }
         }
     }
     0
+}
+
+/// LF to CRLF; existing CRs are dropped first, so CRLF stays CRLF.
+#[cfg(feature = "alloc")]
+fn convert(content: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(content.len() + content.len() / 8);
+    for &c in content {
+        if c == b'\n' {
+            out.push(b'\r');
+        }
+        if c != b'\r' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

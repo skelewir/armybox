@@ -247,7 +247,19 @@ pub fn uniq(argc: i32, argv: *const *const u8) -> i32 {
             if should_print {
                 let mut ok = true;
                 if count {
-                    ok = io::write_num(out_fd, cnt as u64) >= 0 && io::write_str(out_fd, b" ") >= 0;
+                    // "%7d " like GNU and BusyBox.
+                    let mut b = *b"                     ";
+                    let mut k = b.len() - 1;
+                    let mut n = cnt;
+                    loop {
+                        k -= 1;
+                        b[k] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    ok = io::write_all(out_fd, &b[k.min(b.len() - 8)..]) >= 0;
                 }
                 ok = ok && io::write_all(out_fd, line) >= 0 && io::write_str(out_fd, b"\n") >= 0;
                 if !ok {

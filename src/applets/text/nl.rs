@@ -190,6 +190,11 @@ pub fn nl(argc: i32, argv: *const *const u8) -> i32 {
                     return 1;
                 }
                 counter = counter.wrapping_add(incr);
+            } else {
+                // GNU and BusyBox pad an unnumbered line to the text column.
+                for _ in 0..width + sep.len() {
+                    io::write_str(1, b" ");
+                }
             }
             if io::write_all(1, seg) < 0 || io::write_str(1, b"\n") < 0 {
                 io::write_str(2, b"nl: write error\n");

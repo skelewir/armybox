@@ -27,7 +27,9 @@ mod head;
 mod nl;
 #[cfg(feature = "paste")]
 mod paste;
-#[cfg(feature = "printf")]
+// echo -e shares the escape decoder of printf.
+#[cfg(any(feature = "printf", feature = "echo"))]
+#[cfg_attr(not(feature = "printf"), allow(dead_code))]
 mod printf;
 #[cfg(feature = "rev")]
 mod rev;

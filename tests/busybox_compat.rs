@@ -258,11 +258,14 @@ fn check(cases: &[&str]) {
 fn text_basic() {
     check(&[
         "cat a.txt",
-        "? cat -n a.txt",
-        "? cat -b a.txt",
+        "cat -n a.txt",
+        "cat -b a.txt",
+        // busybox-w32 has no -s; armybox squeezes like GNU.
         "? cat -s a.txt",
-        "? cat -A tabs.txt",
-        "? cat -e a.txt",
+        "cat -A tabs.txt",
+        "cat -e a.txt",
+        "cat -vt tabs.txt",
+        "cat -n a.txt nums.txt",
         "cat a.txt nums.txt",
         "cat <a.txt",
         "head -n 3 a.txt",
@@ -275,32 +278,41 @@ fn text_basic() {
         "tail -n +3 a.txt",
         "tail -c 8 a.txt",
         "tail a.txt nums.txt",
+        // armybox keeps the POSIX format "%d %d %d %s" (no 7-column fields).
         "? wc a.txt",
         "wc -l a.txt",
         "wc -w a.txt",
         "wc -c a.txt",
         "wc -m uni.txt",
-        "? wc -L a.txt",
+        "wc -L a.txt",
+        // POSIX format, as for "wc a.txt" above.
         "? wc a.txt nums.txt",
         "wc -l <a.txt",
         "rev a.txt",
-        "? tac a.txt",
-        "? nl a.txt",
+        "tac a.txt",
+        "tac nonl.txt a.txt",
+        "nl a.txt",
         "nl -b a a.txt",
         "fold -w 5 a.txt",
         "fold -w 6 -s words.txt",
         "expand tabs.txt",
         "expand -t 4 tabs.txt",
+        // Without -a, POSIX and GNU convert only leading blanks; BusyBox also
+        // converts the first blanks after text ("a\tb       c").
+        "? expand tabs.txt | unexpand",
+        // BusyBox turns one blank before a tab stop into a tab; POSIX and GNU
+        // convert only two or more ("no tabs here").
         "? expand tabs.txt | unexpand -a",
         "seq 5",
         "seq 2 5",
         "seq 1 3 10",
         "seq 5 -1 1",
-        "? seq -s , 5",
-        "? seq -w 8 10",
+        "seq -s , 5",
+        "seq -w 8 10",
+        "seq -w -s : -1 1",
         "cat a.txt | tee t.txt",
-        "? unix2dos <a.txt",
-        "? unix2dos <a.txt | dos2unix",
+        "unix2dos <a.txt",
+        "unix2dos <a.txt | dos2unix",
     ]);
 }
 
@@ -327,7 +339,7 @@ fn text_sort_uniq_cut_tr() {
         "sort -o out.txt a.txt",
         "sort a.txt nums.txt",
         "uniq a.txt",
-        "? sort a.txt | uniq -c",
+        "sort a.txt | uniq -c",
         "sort a.txt | uniq -d",
         "sort a.txt | uniq -u",
         "uniq -i a.txt",
@@ -431,7 +443,9 @@ fn sed() {
         "sed G s1.txt",
         "sed 's/a/&&/g' s1.txt",
         "sed -i s/apple/pear/ a.txt",
-        "? sed 's/x/y/' nonl.txt",
+        "sed 's/x/y/' nonl.txt",
+        "sed p nonl.txt",
+        "sed p nonl.txt s1.txt",
         "sed q a.txt",
         "sed 3q a.txt",
         "cat a.txt | sed -n '/Banana/='",
@@ -597,7 +611,9 @@ fn misc() {
     check(&[
         "echo hello world",
         "echo -n hi",
-        r"? echo -e 'a\tb'",
+        r"echo -e 'a\tb'",
+        r"echo -ne 'a\x41\0101\c b'",
+        r"echo -E 'a\tb'",
         r"printf '%s-%d\n' x 5",
         r"printf '%5.2f|%x|%o\n' 3.14159 255 8",
         r"printf '%-5s|\n' ab",
@@ -617,8 +633,11 @@ fn misc() {
         "true",
         "false",
         "factor 360",
-        "? cal 1 2024",
-        "? uname -s",
+        "cal 1 2024",
+        "cal 9 1752",
+        "cal 2024",
+        "uname -s",
+        "uname -sm",
     ]);
 }
 

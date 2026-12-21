@@ -29,8 +29,9 @@ fn posix_nl_body_text() {
     let result = run_with_stdin(&["nl", "-bt"], b"hello\n\nworld\n");
     assert_success(&result);
     // Blank line is not numbered; the counter does not advance for it, so
-    // "world" is line 2, and the blank line is emitted with no number.
-    assert_eq!(result.1, "     1\thello\n\n     2\tworld\n");
+    // "world" is line 2. Like GNU and BusyBox, the blank line is padded with
+    // blanks to the text column (width 6 + separator).
+    assert_eq!(result.1, "     1\thello\n       \n     2\tworld\n");
 }
 
 /// nl -v START -i INCR: custom start and increment.

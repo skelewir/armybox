@@ -11,7 +11,7 @@ use crate::sys;
 ///
 /// # Synopsis
 /// ```text
-/// wc [-c|-m] [-lw] [file...]
+/// wc [-c|-m] [-lwL] [file...]
 /// ```
 ///
 /// # Description
@@ -22,6 +22,7 @@ use crate::sys;
 /// - `-l`: Write line count
 /// - `-w`: Write word count
 /// - `-m`: Write character count
+/// - `-L`: Write the length of the longest line (tabs to 8 columns)
 ///
 /// # Exit Status
 /// - 0: Success
@@ -33,6 +34,7 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
     let mut show_words = false;
     let mut show_bytes = false;
     let mut show_chars = false;
+    let mut show_max = false;
 
     #[cfg(feature = "alloc")]
     let mut files: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
@@ -40,7 +42,7 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
     for i in 1..argc {
         if let Some(arg) = unsafe { get_arg(argv, i) } {
             if arg == b"--help" {
-                io::write_str(1, b"usage: wc [-clmw] [file...]\n");
+                io::write_str(1, b"usage: wc [-clmwL] [file...]\n");
                 return 0;
             }
             if arg.len() > 2 && arg.starts_with(b"--") {
@@ -62,6 +64,9 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
                 if has_opt(arg, b'm') {
                     show_chars = true;
                 }
+                if has_opt(arg, b'L') {
+                    show_max = true;
+                }
             } else {
                 #[cfg(feature = "alloc")]
                 files.push(arg);
@@ -69,11 +74,13 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
         }
     }
 
-    if !show_lines && !show_words && !show_bytes && !show_chars {
+    if !show_lines && !show_words && !show_bytes && !show_chars && !show_max {
         show_lines = true;
         show_words = true;
         show_bytes = true;
     }
+
+    let show = [show_lines, show_words, show_bytes, show_chars, show_max];
 
     #[cfg(feature = "alloc")]
     {
@@ -87,6 +94,7 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
             w: u64,
             b: u64,
             c: u64,
+            m: u64,
             name: Option<&'a [u8]>,
         }
         let mut rows: Vec<Row> = Vec::new();
@@ -95,15 +103,17 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
         let mut total_words = 0u64;
         let mut total_bytes = 0u64;
         let mut total_chars = 0u64;
+        let mut total_max = 0u64;
         let mut had_error = false;
 
         if files.is_empty() {
-            let (l, w, b, c) = wc_fd(0);
+            let (l, w, b, c, m) = wc_fd(0);
             rows.push(Row {
                 l,
                 w,
                 b,
                 c,
+                m,
                 name: None,
             });
         } else {
@@ -121,7 +131,7 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
                     continue;
                 }
 
-                let (l, w, b, c) = wc_fd(fd);
+                let (l, w, b, c, m) = wc_fd(fd);
                 if fd != 0 {
                     io::close(fd);
                 }
@@ -130,12 +140,14 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
                 total_words += w;
                 total_bytes += b;
                 total_chars += c;
+                total_max = total_max.max(m);
 
                 rows.push(Row {
                     l,
                     w,
                     b,
                     c,
+                    m,
                     name: Some(path),
                 });
             }
@@ -146,6 +158,7 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
                     w: total_words,
                     b: total_bytes,
                     c: total_chars,
+                    m: total_max,
                     name: Some(b"total"),
                 });
             }
@@ -166,13 +179,14 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
             if show_chars && r.c > max_count {
                 max_count = r.c;
             }
+            if show_max && r.m > max_count {
+                max_count = r.m;
+            }
         }
         let width = digit_count(max_count);
 
         for r in &rows {
-            if !print_counts(
-                show_lines, show_words, show_bytes, show_chars, r.l, r.w, r.b, r.c, width, r.name,
-            ) {
+            if !print_counts(&show, [r.l, r.w, r.b, r.c, r.m], width, r.name) {
                 io::write_str(2, b"wc: write error\n");
                 return 1;
             }
@@ -185,19 +199,9 @@ pub fn wc(argc: i32, argv: *const *const u8) -> i32 {
 
     #[cfg(not(feature = "alloc"))]
     {
-        let (l, w, b, c) = wc_fd(0);
-        if !print_counts(
-            show_lines,
-            show_words,
-            show_bytes,
-            show_chars,
-            l,
-            w,
-            b,
-            c,
-            digit_count(l.max(w).max(b).max(c)),
-            None,
-        ) {
+        let (l, w, b, c, m) = wc_fd(0);
+        let width = digit_count(l.max(w).max(b).max(c).max(m));
+        if !print_counts(&show, [l, w, b, c, m], width, None) {
             io::write_str(2, b"wc: write error\n");
             return 1;
         }
@@ -227,55 +231,20 @@ fn write_num_padded(n: u64, width: usize) -> bool {
     io::write_num(1, n) >= 0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn print_counts(
-    show_lines: bool,
-    show_words: bool,
-    show_bytes: bool,
-    show_chars: bool,
-    lines: u64,
-    words: u64,
-    bytes: u64,
-    chars: u64,
-    width: usize,
-    name: Option<&[u8]>,
-) -> bool {
+/// Write the shown counts (lines, words, bytes, chars, longest line), then
+/// the name. Returns false on write error.
+fn print_counts(show: &[bool; 5], counts: [u64; 5], width: usize, name: Option<&[u8]>) -> bool {
     let mut first = true;
-    if show_lines {
-        if !first && io::write_str(1, b" ") < 0 {
-            return false;
+    for (&s, n) in show.iter().zip(counts) {
+        if s {
+            if !first && io::write_str(1, b" ") < 0 {
+                return false;
+            }
+            if !write_num_padded(n, width) {
+                return false;
+            }
+            first = false;
         }
-        if !write_num_padded(lines, width) {
-            return false;
-        }
-        first = false;
-    }
-    if show_words {
-        if !first && io::write_str(1, b" ") < 0 {
-            return false;
-        }
-        if !write_num_padded(words, width) {
-            return false;
-        }
-        first = false;
-    }
-    if show_bytes {
-        if !first && io::write_str(1, b" ") < 0 {
-            return false;
-        }
-        if !write_num_padded(bytes, width) {
-            return false;
-        }
-        first = false;
-    }
-    if show_chars {
-        if !first && io::write_str(1, b" ") < 0 {
-            return false;
-        }
-        if !write_num_padded(chars, width) {
-            return false;
-        }
-        first = false;
     }
     if let Some(name) = name {
         if !first && io::write_str(1, b" ") < 0 {
@@ -288,12 +257,13 @@ fn print_counts(
     io::write_str(1, b"\n") >= 0
 }
 
-fn wc_fd(fd: i32) -> (u64, u64, u64, u64) {
+fn wc_fd(fd: i32) -> (u64, u64, u64, u64, u64) {
     let mut lines = 0u64;
     let mut words = 0u64;
     let mut bytes = 0u64;
     let mut chars = 0u64;
     let mut in_word = false;
+    let (mut pos, mut max) = (0u64, 0u64);
 
     let mut buf = [0u8; 4096];
     loop {
@@ -312,6 +282,17 @@ fn wc_fd(fd: i32) -> (u64, u64, u64, u64) {
             if c == b'\n' {
                 lines += 1;
             }
+            // Line length as BusyBox counts it: printable characters, tabs
+            // to the next multiple of 8; \n \r \f \v end a line.
+            match c {
+                b'\t' => pos = (pos | 7) + 1,
+                b'\n' | b'\r' | 0x0b | 0x0c => {
+                    max = max.max(pos);
+                    pos = 0;
+                }
+                _ if c >= 0x20 && c != 0x7f && (c & 0xC0) != 0x80 => pos += 1,
+                _ => {}
+            }
 
             let is_space =
                 c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' || c == 0x0b || c == 0x0c;
@@ -324,7 +305,7 @@ fn wc_fd(fd: i32) -> (u64, u64, u64, u64) {
         }
     }
 
-    (lines, words, bytes, chars)
+    (lines, words, bytes, chars, max.max(pos))
 }
 
 #[cfg(test)]

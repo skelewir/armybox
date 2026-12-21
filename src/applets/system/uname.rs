@@ -22,45 +22,24 @@ use crate::io;
 /// - `-n`: Print network node hostname
 /// - `-r`: Print operating system release
 /// - `-s`: Print operating system name (default)
+/// - `-v`: Print operating system version
 ///
 /// # Exit Status
 /// - 0: Success
-/// - >0: An error occurred
+/// - &gt;0: An error occurred
 pub fn uname(argc: i32, argv: *const *const u8) -> i32 {
-    let mut show_all = false;
-    let mut show_s = false;
-    let mut show_n = false;
-    let mut show_r = false;
-    let mut show_m = false;
-
+    // Fields in POSIX output order: s n r v m.
+    let letters = *b"snrvm";
+    let mut show = [false; 5];
     for i in 1..argc {
         if let Some(arg) = unsafe { get_arg(argv, i) } {
-            if has_opt(arg, b'a') {
-                show_all = true;
-            }
-            if has_opt(arg, b's') {
-                show_s = true;
-            }
-            if has_opt(arg, b'n') {
-                show_n = true;
-            }
-            if has_opt(arg, b'r') {
-                show_r = true;
-            }
-            if has_opt(arg, b'm') {
-                show_m = true;
+            for (k, &c) in letters.iter().enumerate() {
+                show[k] |= has_opt(arg, c) || has_opt(arg, b'a');
             }
         }
     }
-
-    if show_all {
-        show_s = true;
-        show_n = true;
-        show_r = true;
-        show_m = true;
-    }
-    if !show_s && !show_n && !show_r && !show_m {
-        show_s = true;
+    if !show.contains(&true) {
+        show[0] = true;
     }
 
     let mut uts: libc::utsname = unsafe { core::mem::zeroed() };
@@ -68,28 +47,22 @@ pub fn uname(argc: i32, argv: *const *const u8) -> i32 {
         return 1;
     }
 
-    if show_s {
-        io::write_all(1, unsafe {
-            io::cstr_to_slice(uts.sysname.as_ptr() as *const u8)
-        });
-        io::write_str(1, b" ");
-    }
-    if show_n {
-        io::write_all(1, unsafe {
-            io::cstr_to_slice(uts.nodename.as_ptr() as *const u8)
-        });
-        io::write_str(1, b" ");
-    }
-    if show_r {
-        io::write_all(1, unsafe {
-            io::cstr_to_slice(uts.release.as_ptr() as *const u8)
-        });
-        io::write_str(1, b" ");
-    }
-    if show_m {
-        io::write_all(1, unsafe {
-            io::cstr_to_slice(uts.machine.as_ptr() as *const u8)
-        });
+    let fields = [
+        uts.sysname.as_ptr(),
+        uts.nodename.as_ptr(),
+        uts.release.as_ptr(),
+        uts.version.as_ptr(),
+        uts.machine.as_ptr(),
+    ];
+    let mut sep = false;
+    for (k, f) in fields.iter().enumerate() {
+        if show[k] {
+            if sep {
+                io::write_str(1, b" ");
+            }
+            io::write_all(1, unsafe { io::cstr_to_slice(*f as *const u8) });
+            sep = true;
+        }
     }
     io::write_str(1, b"\n");
     0
