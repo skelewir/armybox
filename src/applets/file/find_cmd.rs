@@ -14,6 +14,12 @@ use alloc::vec::Vec;
 enum Pred {
     /// `-name PATTERN` — basename matches shell glob (`*`, `?`, `[..]`).
     Name(&'static [u8]),
+    /// `-path PATTERN` — whole path matches shell glob (`*` matches `/` too).
+    Path(&'static [u8]),
+    /// `-ipath PATTERN` — as `-path`, ignoring ASCII case (pattern lowercased).
+    IPath(Vec<u8>),
+    /// `-empty` — empty regular file or directory.
+    Empty,
     /// `-type c` — file is of the given type character.
     Type(u8),
     /// `-print` — print the path (action).
@@ -40,9 +46,10 @@ enum Expr {
     Not(Box<Expr>),
 }
 
-/// Global traversal configuration (from `-depth` / `-maxdepth`).
+/// Global traversal configuration (from `-depth` / `-mindepth` / `-maxdepth`).
 struct Cfg {
     depth_first: bool,
+    mindepth: usize,
     maxdepth: usize,
 }
 
@@ -86,9 +93,10 @@ pub fn find(argc: i32, argv: *const *const u8) -> i32 {
     }
 
     // Pre-pass over expression tokens: extract global options (-depth,
-    // -maxdepth) and gather the remaining predicate/operator tokens.
+    // -mindepth, -maxdepth) and gather the remaining predicate/operator tokens.
     let mut cfg = Cfg {
         depth_first: false,
+        mindepth: 0,
         maxdepth: usize::MAX,
     };
     let mut toks: Vec<&'static [u8]> = Vec::new();
@@ -102,16 +110,22 @@ pub fn find(argc: i32, argv: *const *const u8) -> i32 {
             i += 1;
             continue;
         }
-        if a == b"-maxdepth" {
+        if a == b"-maxdepth" || a == b"-mindepth" {
             i += 1;
             let n = match unsafe { get_arg(argv, i) }.and_then(parse_usize) {
                 Some(n) => n,
                 None => {
-                    io::write_str(2, b"find: invalid argument to -maxdepth\n");
+                    io::write_str(2, b"find: invalid argument to ");
+                    io::write_all(2, a);
+                    io::write_str(2, b"\n");
                     return 2;
                 }
             };
-            cfg.maxdepth = n;
+            if a == b"-maxdepth" {
+                cfg.maxdepth = n;
+            } else {
+                cfg.mindepth = n;
+            }
             i += 1;
             continue;
         }
@@ -183,18 +197,22 @@ fn process(
         can_descend = false;
     }
 
+    // Entries above -mindepth are walked but not tested.
+    let test = depth >= cfg.mindepth;
     if cfg.depth_first {
         if can_descend {
             descend(path, depth, cfg, expr, ret, abort);
         }
-        if *abort {
+        if *abort || !test {
             return;
         }
         let mut prune = false;
         eval(expr, path, name, &st, &mut prune, ret, abort);
     } else {
         let mut prune = false;
-        eval(expr, path, name, &st, &mut prune, ret, abort);
+        if test {
+            eval(expr, path, name, &st, &mut prune, ret, abort);
+        }
         if can_descend && !prune && !*abort {
             descend(path, depth, cfg, expr, ret, abort);
         }
@@ -295,6 +313,13 @@ fn eval_pred(
     match p {
         Pred::True => true,
         Pred::Name(pat) => glob_match(pat, name),
+        Pred::Path(pat) => glob_match(pat, path),
+        Pred::IPath(pat) => glob_match(pat, &path.to_ascii_lowercase()),
+        Pred::Empty => match st.st_mode as u32 & libc::S_IFMT as u32 {
+            m if m == libc::S_IFREG as u32 => st.st_size == 0,
+            m if m == libc::S_IFDIR as u32 => dir_empty(path),
+            _ => false,
+        },
         Pred::Type(c) => type_match(*c, st.st_mode as libc::mode_t),
         Pred::Print => {
             // A failed stdout write (e.g. EPIPE from `find | head`) must set a
@@ -427,6 +452,34 @@ fn run_exec(template: &[&[u8]], path: &[u8], ret: &mut i32) -> bool {
         *ret = 1;
     }
     ok
+}
+
+/// Whether a directory has no entries but `.` and `..` (false if unreadable).
+fn dir_empty(path: &[u8]) -> bool {
+    let fd = io::open(path, libc::O_RDONLY | libc::O_DIRECTORY, 0);
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let mut empty = true;
+    'read: loop {
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < n as usize {
+            let dirent = unsafe { &*(buf.as_ptr().add(offset) as *const libc::dirent64) };
+            let name = unsafe { io::cstr_to_slice(dirent.d_name.as_ptr() as *const u8) };
+            if name != b"." && name != b".." {
+                empty = false;
+                break 'read;
+            }
+            offset += dirent.d_reclen as usize;
+        }
+    }
+    io::close(fd);
+    empty
 }
 
 /// Write a `find: 'PATH': strerror` diagnostic to stderr.
@@ -668,6 +721,12 @@ impl<'a> Parser<'a> {
         let t = self.next()?;
         let pred = if t == b"-name" {
             Pred::Name(self.next()?)
+        } else if t == b"-path" || t == b"-wholename" {
+            Pred::Path(self.next()?)
+        } else if t == b"-ipath" {
+            Pred::IPath(self.next()?.to_ascii_lowercase())
+        } else if t == b"-empty" {
+            Pred::Empty
         } else if t == b"-type" {
             let a = self.next()?;
             if a.len() != 1 {
