@@ -38,27 +38,27 @@ fn write_failed() -> bool {
 
 /// Print a short usage summary (for `--help`).
 fn print_help() {
-    out(b"Usage: ls [-aAcdFhilpRrStu1] [file...]\n");
+    out(b"Usage: ls [-aACcdFhilpRrStux1] [file...]\n");
 }
 
 /// Parsed command-line options.
 #[derive(Clone, Copy)]
 struct Flags {
-    show_all: bool,     // -a  include . and ..
-    almost_all: bool,   // -A  include hidden but not . and ..
-    long_format: bool,  // -l
-    one_per_line: bool, // -1
-    recursive: bool,    // -R
-    show_inode: bool,   // -i
-    classify: bool,     // -F  append */@/=/|/ indicator
-    slash_dir: bool,    // -p  append / to directories
-    dir_only: bool,     // -d  list directory itself, not contents
-    sort_time: bool,    // -t  sort by time
-    sort_size: bool,    // -S  sort by size (descending)
-    reverse: bool,      // -r  reverse sort order
-    use_atime: bool,    // -u  use access time
-    use_ctime: bool,    // -c  use status-change time
-    human: bool,        // -h  human-readable sizes
+    show_all: bool,    // -a  include . and ..
+    almost_all: bool,  // -A  include hidden but not . and ..
+    long_format: bool, // -l
+    columns: u8,       // 0: one per line (-1), b'C': down (-C), b'x': across (-x)
+    recursive: bool,   // -R
+    show_inode: bool,  // -i
+    classify: bool,    // -F  append */@/=/|/ indicator
+    slash_dir: bool,   // -p  append / to directories
+    dir_only: bool,    // -d  list directory itself, not contents
+    sort_time: bool,   // -t  sort by time
+    sort_size: bool,   // -S  sort by size (descending)
+    reverse: bool,     // -r  reverse sort order
+    use_atime: bool,   // -u  use access time
+    use_ctime: bool,   // -c  use status-change time
+    human: bool,       // -h  human-readable sizes
 }
 
 impl Flags {
@@ -137,12 +137,13 @@ impl Entry {
 ///
 /// # Synopsis
 /// ```text
-/// ls [-aAcdFhilpRrStu1] [file...]
+/// ls [-aACcdFhilpRrStux1] [file...]
 /// ```
 ///
 /// # Options
 /// - `-a`: Show all files including . and ..
 /// - `-A`: Show all files except . and ..
+/// - `-C`: Columns sorted down (the default on a terminal)
 /// - `-c`: Use status-change time for sorting/display
 /// - `-d`: List directories themselves, not their contents
 /// - `-F`: Append indicator (/, *, @, =, |)
@@ -155,7 +156,8 @@ impl Entry {
 /// - `-S`: Sort by file size (largest first)
 /// - `-t`: Sort by modification time (newest first)
 /// - `-u`: Use access time for sorting/display
-/// - `-1`: One entry per line
+/// - `-x`: Columns sorted across
+/// - `-1`: One entry per line (the default when stdout is not a terminal)
 ///
 /// # Exit Status
 /// - 0: Success
@@ -165,7 +167,7 @@ pub fn ls(argc: i32, argv: *const *const u8) -> i32 {
         show_all: false,
         almost_all: false,
         long_format: false,
-        one_per_line: false,
+        columns: if io::isatty(1) { b'C' } else { 0 },
         recursive: false,
         show_inode: false,
         classify: false,
@@ -206,7 +208,8 @@ pub fn ls(argc: i32, argv: *const *const u8) -> i32 {
                         b'a' => flags.show_all = true,
                         b'A' => flags.almost_all = true,
                         b'l' => flags.long_format = true,
-                        b'1' => flags.one_per_line = true,
+                        b'1' => flags.columns = 0,
+                        b'C' | b'x' => flags.columns = c,
                         b'R' => flags.recursive = true,
                         b'i' => flags.show_inode = true,
                         b'F' => flags.classify = true,
@@ -225,10 +228,6 @@ pub fn ls(argc: i32, argv: *const *const u8) -> i32 {
                 operands.push(arg);
             }
         }
-    }
-
-    if flags.long_format {
-        flags.one_per_line = true;
     }
 
     if operands.is_empty() {
@@ -257,6 +256,11 @@ pub fn ls(argc: i32, argv: *const *const u8) -> i32 {
             e.fill(&st);
             file_entries.push(e);
         }
+    }
+
+    dirs.sort_unstable();
+    if flags.reverse {
+        dirs.reverse();
     }
 
     let total = file_entries.len() + dirs.len();
@@ -436,42 +440,68 @@ fn sort_entries(entries: &mut [Entry], flags: &Flags) {
 /// (used to build full paths for stat/readlink); pass an empty slice when the
 /// entry names are already complete paths (file operands).
 fn print_entries(entries: &[Entry], dir: &[u8], names_are_paths: bool, flags: &Flags) {
-    let mut col = 0usize;
-    let term_width = 80usize;
-
-    for e in entries {
-        if flags.long_format {
+    if flags.long_format {
+        for e in entries {
             print_long(e, dir, names_are_paths, flags);
             out(b"\n");
-        } else if flags.one_per_line {
-            if flags.show_inode && e.have_stat {
-                out_num(e.ino);
-                out(b" ");
-            }
-            out(&e.name);
-            write_suffix(e, flags);
-            out(b"\n");
-        } else {
-            // Columnar output.
-            let entry_len = e.name.len() + 2;
-            if col + entry_len > term_width && col > 0 {
-                out(b"\n");
-                col = 0;
-            }
-            if flags.show_inode && e.have_stat {
-                out_num(e.ino);
-                out(b" ");
-            }
-            out(&e.name);
-            write_suffix(e, flags);
-            out(b"  ");
-            col += entry_len;
         }
+        return;
     }
-
-    if !flags.one_per_line && !flags.long_format && col > 0 {
+    // Columns as BusyBox: width = longest name + 2; one column per line for -1.
+    let inode = |e: &Entry| flags.show_inode && e.have_stat;
+    let width = entries
+        .iter()
+        .map(|e| name_width(&e.name) + if inode(e) { digits(e.ino) + 1 } else { 0 })
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let ncols = if flags.columns == 0 {
+        1
+    } else {
+        (80 / width).max(1)
+    };
+    let nrows = entries.len().div_ceil(ncols);
+    for row in 0..nrows {
+        let (mut col, mut next) = (0, 0);
+        for c in 0..ncols {
+            let i = if flags.columns == b'x' {
+                row * ncols + c
+            } else {
+                c * nrows + row
+            };
+            let Some(e) = entries.get(i) else { continue };
+            while col < next {
+                out(b" ");
+                col += 1;
+            }
+            next = col + width;
+            if inode(e) {
+                out_num(e.ino);
+                out(b" ");
+                col += digits(e.ino) + 1;
+            }
+            out(&e.name);
+            let s = suffix(e, flags);
+            out(s);
+            col += name_width(&e.name) + s.len();
+        }
         out(b"\n");
     }
+}
+
+/// Display width of a name: UTF-8 characters, not bytes.
+fn name_width(name: &[u8]) -> usize {
+    name.iter().filter(|&&b| b & 0xC0 != 0x80).count()
+}
+
+/// Number of decimal digits in `n`.
+fn digits(mut n: u64) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
 }
 
 /// Emit one long-format line for an entry (without trailing newline).
@@ -528,20 +558,29 @@ fn print_long(e: &Entry, dir: &[u8], names_are_paths: bool, flags: &Flags) {
         }
     }
 
-    write_suffix(e, flags);
+    out(suffix(e, flags));
 }
 
-/// Append the -F/-p classification suffix for an entry.
-fn write_suffix(e: &Entry, flags: &Flags) {
-    if !e.have_stat {
-        return;
+/// The -F/-p classification suffix for an entry.
+fn suffix(e: &Entry, flags: &Flags) -> &'static [u8] {
+    if !e.have_stat || !(flags.classify || flags.slash_dir) {
+        return b"";
     }
-    if flags.classify {
-        write_classify_suffix(e.mode);
-    } else if flags.slash_dir {
-        if (e.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32 {
-            out(b"/");
-        }
+    let m = e.mode & libc::S_IFMT as u32;
+    if m == libc::S_IFDIR as u32 {
+        b"/"
+    } else if !flags.classify {
+        b""
+    } else if m == libc::S_IFLNK as u32 {
+        b"@"
+    } else if m == libc::S_IFIFO as u32 {
+        b"|"
+    } else if m == libc::S_IFSOCK as u32 {
+        b"="
+    } else if m == libc::S_IFREG as u32 && e.mode & 0o111 != 0 {
+        b"*"
+    } else {
+        b""
     }
 }
 
@@ -707,28 +746,6 @@ fn format_time(timestamp: u64) {
             out(b"0");
         }
         out_num(minute);
-    }
-}
-
-/// Write classify suffix (-F option)
-fn write_classify_suffix(mode: u32) {
-    match mode & libc::S_IFMT as u32 {
-        m if m == libc::S_IFDIR as u32 => {
-            out(b"/");
-        }
-        m if m == libc::S_IFLNK as u32 => {
-            out(b"@");
-        }
-        m if m == libc::S_IFIFO as u32 => {
-            out(b"|");
-        }
-        m if m == libc::S_IFSOCK as u32 => {
-            out(b"=");
-        }
-        m if m == libc::S_IFREG as u32 && mode & 0o111 != 0 => {
-            out(b"*");
-        }
-        _ => {}
     }
 }
 
