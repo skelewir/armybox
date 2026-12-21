@@ -2,8 +2,6 @@
 //!
 //! POSIX.1-2017 compliant file manipulation utilities.
 
-use super::get_arg;
-
 // Individual utility modules
 #[cfg(any(
     feature = "chattr",

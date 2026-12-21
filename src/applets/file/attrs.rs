@@ -4,7 +4,7 @@
 //! setfattr for extended attributes, fstype for filesystem detection,
 //! and makedevs for device node creation.
 
-use super::get_arg;
+use crate::applets::get_arg;
 use crate::io;
 
 // Linux ext2/ext3/ext4 attribute flags
