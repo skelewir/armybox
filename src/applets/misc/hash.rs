@@ -1,4 +1,4 @@
-//! Hash utilities - md5sum, sha1sum, sha256sum, etc.
+//! Hash utilities - md5sum, sha1sum, sha256sum, sha512sum, sha3sum, cksum, crc32, etc.
 //!
 //! Compute and check cryptographic hashes.
 
@@ -177,6 +177,18 @@ mod sha256 {
             }
         }
 
+        pub fn new224() -> Self {
+            Sha256 {
+                state: [
+                    0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511,
+                    0x64f98fa7, 0xbefa4fa4,
+                ],
+                count: 0,
+                buffer: [0; 64],
+                buflen: 0,
+            }
+        }
+
         pub fn update(&mut self, data: &[u8]) {
             self.count += data.len() as u64;
             let mut offset = 0;
@@ -286,6 +298,292 @@ mod sha256 {
             self.state[5] = self.state[5].wrapping_add(f);
             self.state[6] = self.state[6].wrapping_add(g);
             self.state[7] = self.state[7].wrapping_add(h);
+        }
+    }
+}
+
+// SHA-512 implementation (SHA-384 uses other initial values and a shorter output)
+mod sha512 {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+
+    pub struct Sha512 {
+        state: [u64; 8],
+        count: u64,
+        buffer: [u8; 128],
+        buflen: usize,
+    }
+
+    impl Sha512 {
+        pub fn new(state: [u64; 8]) -> Self {
+            Sha512 {
+                state,
+                count: 0,
+                buffer: [0; 128],
+                buflen: 0,
+            }
+        }
+
+        pub fn update(&mut self, data: &[u8]) {
+            self.count += data.len() as u64;
+            for &b in data {
+                self.buffer[self.buflen] = b;
+                self.buflen += 1;
+                if self.buflen == 128 {
+                    self.transform();
+                    self.buflen = 0;
+                }
+            }
+        }
+
+        pub fn finalize(&mut self) -> [u8; 64] {
+            let bit_len = self.count * 8;
+            self.update(&[0x80]);
+            while self.buflen != 112 {
+                self.update(&[0]);
+            }
+            self.update(&[0; 8]);
+            self.update(&bit_len.to_be_bytes());
+
+            let mut result = [0u8; 64];
+            for (i, &s) in self.state.iter().enumerate() {
+                result[i * 8..i * 8 + 8].copy_from_slice(&s.to_be_bytes());
+            }
+            result
+        }
+
+        fn transform(&mut self) {
+            let mut w = [0u64; 80];
+            for i in 0..16 {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&self.buffer[i * 8..i * 8 + 8]);
+                w[i] = u64::from_be_bytes(b);
+            }
+            for i in 16..80 {
+                let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+                let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+
+            let mut v = self.state;
+            for i in 0..80 {
+                let [a, b, c, d, e, f, g, h] = v;
+                let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                v = [
+                    temp1.wrapping_add(s0.wrapping_add(maj)),
+                    a,
+                    b,
+                    c,
+                    d.wrapping_add(temp1),
+                    e,
+                    f,
+                    g,
+                ];
+            }
+            for (s, x) in self.state.iter_mut().zip(v) {
+                *s = s.wrapping_add(x);
+            }
+        }
+    }
+}
+
+// SHA-3 (Keccak-f[1600] sponge)
+mod sha3 {
+    const RC: [u64; 24] = [
+        0x0000000000000001,
+        0x0000000000008082,
+        0x800000000000808a,
+        0x8000000080008000,
+        0x000000000000808b,
+        0x0000000080000001,
+        0x8000000080008081,
+        0x8000000000008009,
+        0x000000000000008a,
+        0x0000000000000088,
+        0x0000000080008009,
+        0x000000008000000a,
+        0x000000008000808b,
+        0x800000000000008b,
+        0x8000000000008089,
+        0x8000000000008003,
+        0x8000000000008002,
+        0x8000000000000080,
+        0x000000000000800a,
+        0x800000008000000a,
+        0x8000000080008081,
+        0x8000000000008080,
+        0x0000000080000001,
+        0x8000000080008008,
+    ];
+    const ROTC: [u32; 24] = [
+        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+    ];
+    const PILN: [usize; 24] = [
+        10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+    ];
+
+    pub struct Sha3 {
+        st: [u64; 25],
+        pos: usize,
+        rate: usize,
+    }
+
+    impl Sha3 {
+        /// `len` is the digest size in bytes (28, 32, 48 or 64).
+        pub fn new(len: usize) -> Self {
+            Sha3 {
+                st: [0; 25],
+                pos: 0,
+                rate: 200 - 2 * len,
+            }
+        }
+
+        fn xor(&mut self, b: u8) {
+            self.st[self.pos / 8] ^= (b as u64) << (8 * (self.pos % 8));
+        }
+
+        pub fn update(&mut self, data: &[u8]) {
+            for &b in data {
+                self.xor(b);
+                self.pos += 1;
+                if self.pos == self.rate {
+                    self.keccakf();
+                    self.pos = 0;
+                }
+            }
+        }
+
+        pub fn finalize(&mut self) -> [u8; 64] {
+            self.xor(0x06);
+            self.pos = self.rate - 1;
+            self.xor(0x80);
+            self.keccakf();
+            let mut result = [0u8; 64];
+            for i in 0..8 {
+                result[i * 8..i * 8 + 8].copy_from_slice(&self.st[i].to_le_bytes());
+            }
+            result
+        }
+
+        fn keccakf(&mut self) {
+            let st = &mut self.st;
+            for rc in RC {
+                let mut bc = [0u64; 5];
+                for i in 0..5 {
+                    bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+                }
+                for i in 0..5 {
+                    let t = bc[(i + 4) % 5] ^ bc[(i + 1) % 5].rotate_left(1);
+                    for j in (0..25).step_by(5) {
+                        st[j + i] ^= t;
+                    }
+                }
+                let mut t = st[1];
+                for i in 0..24 {
+                    let j = PILN[i];
+                    let tmp = st[j];
+                    st[j] = t.rotate_left(ROTC[i]);
+                    t = tmp;
+                }
+                for j in (0..25).step_by(5) {
+                    bc.copy_from_slice(&st[j..j + 5]);
+                    for i in 0..5 {
+                        st[j + i] ^= (!bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+                    }
+                }
+                st[0] ^= rc;
+            }
         }
     }
 }
@@ -413,146 +711,362 @@ mod sha1 {
     }
 }
 
-fn print_hash(hash: &[u8], filename: &[u8]) {
+/// Digest algorithm of a *sum applet.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+    Sha3,
+}
+
+/// Call `f` on each block read from `fd`.
+fn feed(fd: i32, mut f: impl FnMut(&[u8])) {
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = io::read(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        f(&buf[..n as usize]);
+    }
+}
+
+/// Hash `fd` and return the digest as `2 * len` lowercase hex digits in `out`.
+fn digest_hex(kind: Kind, len: usize, fd: i32, out: &mut [u8; 128]) -> usize {
+    let mut d = [0u8; 64];
+    match kind {
+        Kind::Md5 => {
+            let mut h = md5::Md5::new();
+            feed(fd, |b| h.update(b));
+            d[..16].copy_from_slice(&h.finalize());
+        }
+        Kind::Sha1 => {
+            let mut h = sha1::Sha1::new();
+            feed(fd, |b| h.update(b));
+            d[..20].copy_from_slice(&h.finalize());
+        }
+        Kind::Sha256 => {
+            let mut h = if len == 28 {
+                sha256::Sha256::new224()
+            } else {
+                sha256::Sha256::new()
+            };
+            feed(fd, |b| h.update(b));
+            d[..32].copy_from_slice(&h.finalize());
+        }
+        Kind::Sha512 => {
+            let mut h = sha512::Sha512::new(if len == 48 { SHA384_IV } else { SHA512_IV });
+            feed(fd, |b| h.update(b));
+            d = h.finalize();
+        }
+        Kind::Sha3 => {
+            let mut h = sha3::Sha3::new(len);
+            feed(fd, |b| h.update(b));
+            d = h.finalize();
+        }
+    }
+    hex(&d[..len], out)
+}
+
+const SHA512_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+const SHA384_IV: [u64; 8] = [
+    0xcbbb9d5dc1059ed8,
+    0x629a292a367cd507,
+    0x9159015a3070dd17,
+    0x152fecd8f70e5939,
+    0x67332667ffc00b31,
+    0x8eb44a8768581511,
+    0xdb0c2e0d64f98fa7,
+    0x47b5481dbefa4fa4,
+];
+
+/// Write `bytes` as lowercase hex into `out`; return the hex length.
+fn hex(bytes: &[u8], out: &mut [u8]) -> usize {
     const HEX: &[u8] = b"0123456789abcdef";
-    for byte in hash.iter() {
-        let hex = [HEX[(byte >> 4) as usize], HEX[(byte & 0xf) as usize]];
-        io::write_all(1, &hex);
+    for (i, b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0xf) as usize];
     }
-    io::write_str(1, b"  ");
-    io::write_all(1, filename);
-    io::write_str(1, b"\n");
+    bytes.len() * 2
 }
 
-fn md5_hash_fd(fd: i32, filename: &[u8]) {
-    let mut hasher = md5::Md5::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = io::read(fd, &mut buf);
-        if n <= 0 {
-            break;
-        }
-        hasher.update(&buf[..n as usize]);
+/// Open `path` for reading ("-" is stdin); on error print
+/// "NAME: can't open 'PATH': REASON" and return -1.
+fn open_input(name: &[u8], path: &[u8]) -> i32 {
+    if path == b"-" {
+        return 0;
     }
-    let hash = hasher.finalize();
-    print_hash(&hash, filename);
+    let fd = io::open(path, libc::O_RDONLY, 0);
+    if fd < 0 {
+        let s = unsafe { libc::strerror(crate::sys::errno()) };
+        io::write_all(2, name);
+        io::write_str(2, b": can't open '");
+        io::write_all(2, path);
+        io::write_str(2, b"': ");
+        if !s.is_null() {
+            io::write_all(2, unsafe { io::cstr_to_slice(s as *const u8) });
+        }
+        io::write_str(2, b"\n");
+    }
+    fd
 }
 
-fn sha1_hash_fd(fd: i32, filename: &[u8]) {
-    let mut hasher = sha1::Sha1::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = io::read(fd, &mut buf);
-        if n <= 0 {
-            break;
-        }
-        hasher.update(&buf[..n as usize]);
+fn close_input(fd: i32) {
+    if fd > 0 {
+        io::close(fd);
     }
-    let hash = hasher.finalize();
-    print_hash(&hash, filename);
 }
 
-fn sha256_hash_fd(fd: i32, filename: &[u8]) {
-    let mut hasher = sha256::Sha256::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = io::read(fd, &mut buf);
-        if n <= 0 {
+/// Check the "HASH  NAME" lines read from `fd`, like BusyBox `md5sum -c`.
+/// Return true when all lines match.
+fn check_list(name: &[u8], kind: Kind, len: usize, fd: i32, silent: bool, warn: bool) -> bool {
+    let data = io::read_all(fd);
+    let body = data.strip_suffix(b"\n").unwrap_or(&data);
+    let (mut total, mut failed) = (0u64, 0u64);
+    for line in body.split(|&c| c == b'\n').filter(|_| !body.is_empty()) {
+        total += 1;
+        let sep = line.windows(2).position(|w| w == b"  " || w == b" *");
+        let Some(p) = sep else {
+            if warn {
+                io::write_all(2, name);
+                io::write_str(2, b": invalid format\n");
+            }
+            failed += 1;
+            continue;
+        };
+        let path = &line[p + 2..];
+        let f = open_input(name, path);
+        let mut h = [0u8; 128];
+        let ok = f >= 0 && {
+            let n = digest_hex(kind, len, f, &mut h);
+            h[..n] == line[..p]
+        };
+        close_input(f);
+        if !silent {
+            io::write_all(1, path);
+            io::write_str(1, if ok { b": OK\n" } else { b": FAILED\n" });
+        }
+        failed += !ok as u64;
+    }
+    if failed > 0 && !silent {
+        io::write_all(2, name);
+        io::write_str(2, b": WARNING: ");
+        io::write_num(2, failed);
+        io::write_str(2, b" of ");
+        io::write_num(2, total);
+        io::write_str(2, b" computed checksums did NOT match\n");
+    }
+    failed == 0
+}
+
+/// Shared main of the *sum applets: [-c[sw]] [-a BITS] [FILE]...
+/// `len` is the digest size in bytes; sha3sum changes it with -a.
+fn hash_main(argc: i32, argv: *const *const u8, name: &[u8], kind: Kind, mut len: usize) -> i32 {
+    let (mut check, mut silent, mut warn) = (false, false, false);
+    let arg_at = |i: i32| {
+        if i < argc {
+            unsafe { get_arg(argv, i) }
+        } else {
+            None
+        }
+    };
+    let mut i = 1;
+    while let Some(arg) = arg_at(i) {
+        if arg.len() < 2 || arg[0] != b'-' {
             break;
         }
-        hasher.update(&buf[..n as usize]);
+        i += 1;
+        if arg == b"--" {
+            break;
+        }
+        for (k, &c) in arg.iter().enumerate().skip(1) {
+            match c {
+                b'c' => check = true,
+                b's' => silent = true,
+                b'w' => warn = true,
+                b'a' if kind == Kind::Sha3 => {
+                    let v = if k + 1 < arg.len() {
+                        &arg[k + 1..]
+                    } else {
+                        i += 1;
+                        arg_at(i - 1).unwrap_or(b"")
+                    };
+                    len = match v {
+                        b"224" => 28,
+                        b"256" => 32,
+                        b"384" => 48,
+                        b"512" => 64,
+                        _ => {
+                            io::write_all(2, name);
+                            io::write_str(2, b": bad -a ");
+                            io::write_all(2, v);
+                            io::write_str(2, b"\n");
+                            return 2;
+                        }
+                    };
+                    break;
+                }
+                _ => {
+                    io::write_all(2, name);
+                    io::write_str(2, b": invalid option -- '");
+                    io::write_all(2, &[c]);
+                    io::write_str(2, b"'\n");
+                    return 2;
+                }
+            }
+        }
     }
-    let hash = hasher.finalize();
-    print_hash(&hash, filename);
+
+    let mut ret = 0;
+    loop {
+        let path = arg_at(i).unwrap_or(b"-");
+        let fd = open_input(name, path);
+        if fd < 0 {
+            ret = 1;
+        } else if check {
+            if !check_list(name, kind, len, fd, silent, warn) {
+                ret = 1;
+            }
+        } else {
+            let mut h = [0u8; 128];
+            let n = digest_hex(kind, len, fd, &mut h);
+            io::write_all(1, &h[..n]);
+            io::write_str(1, b"  ");
+            io::write_all(1, path);
+            io::write_str(1, b"\n");
+        }
+        close_input(fd);
+        i += 1;
+        if i >= argc {
+            return ret;
+        }
+    }
 }
 
 /// md5sum - compute MD5 message digest
 pub fn md5sum(argc: i32, argv: *const *const u8) -> i32 {
-    if argc == 1 {
-        md5_hash_fd(0, b"-");
-    } else {
-        for i in 1..argc {
-            if let Some(path) = unsafe { get_arg(argv, i) } {
-                if path == b"-" {
-                    md5_hash_fd(0, b"-");
-                } else if path[0] != b'-' {
-                    let fd = io::open(path, libc::O_RDONLY, 0);
-                    if fd < 0 {
-                        continue;
-                    }
-                    md5_hash_fd(fd, path);
-                    io::close(fd);
-                }
-            }
-        }
-    }
-    0
+    hash_main(argc, argv, b"md5sum", Kind::Md5, 16)
 }
 
 /// sha1sum - compute SHA1 message digest
 pub fn sha1sum(argc: i32, argv: *const *const u8) -> i32 {
-    if argc == 1 {
-        sha1_hash_fd(0, b"-");
-    } else {
-        for i in 1..argc {
-            if let Some(path) = unsafe { get_arg(argv, i) } {
-                if path == b"-" {
-                    sha1_hash_fd(0, b"-");
-                } else if path[0] != b'-' {
-                    let fd = io::open(path, libc::O_RDONLY, 0);
-                    if fd < 0 {
-                        continue;
-                    }
-                    sha1_hash_fd(fd, path);
-                    io::close(fd);
-                }
-            }
-        }
-    }
-    0
+    hash_main(argc, argv, b"sha1sum", Kind::Sha1, 20)
 }
 
 /// sha256sum - compute SHA256 message digest
 pub fn sha256sum(argc: i32, argv: *const *const u8) -> i32 {
-    if argc == 1 {
-        sha256_hash_fd(0, b"-");
-    } else {
-        for i in 1..argc {
-            if let Some(path) = unsafe { get_arg(argv, i) } {
-                if path == b"-" {
-                    sha256_hash_fd(0, b"-");
-                } else if path[0] != b'-' {
-                    let fd = io::open(path, libc::O_RDONLY, 0);
-                    if fd < 0 {
-                        continue;
-                    }
-                    sha256_hash_fd(fd, path);
-                    io::close(fd);
-                }
-            }
-        }
-    }
-    0
+    hash_main(argc, argv, b"sha256sum", Kind::Sha256, 32)
 }
 
-// Aliases that delegate to sha256sum
+/// sha224sum - compute SHA224 message digest
 pub fn sha224sum(argc: i32, argv: *const *const u8) -> i32 {
-    sha256sum(argc, argv)
+    hash_main(argc, argv, b"sha224sum", Kind::Sha256, 28)
 }
+
+/// sha384sum - compute SHA384 message digest
 pub fn sha384sum(argc: i32, argv: *const *const u8) -> i32 {
-    sha256sum(argc, argv)
+    hash_main(argc, argv, b"sha384sum", Kind::Sha512, 48)
 }
+
+/// sha512sum - compute SHA512 message digest
 pub fn sha512sum(argc: i32, argv: *const *const u8) -> i32 {
-    sha256sum(argc, argv)
+    hash_main(argc, argv, b"sha512sum", Kind::Sha512, 64)
 }
+
+/// sha3sum - compute SHA3 message digest (SHA3-224 unless -a BITS)
 pub fn sha3sum(argc: i32, argv: *const *const u8) -> i32 {
-    sha256sum(argc, argv)
+    hash_main(argc, argv, b"sha3sum", Kind::Sha3, 28)
 }
+
+/// Shared main of cksum (POSIX CRC: "CRC SIZE NAME") and crc32
+/// (zlib CRC-32: "%08x NAME"). With no FILE, read stdin and print no name.
+fn crc_main(argc: i32, argv: *const *const u8, name: &[u8], posix: bool) -> i32 {
+    let arg_at = |i: i32| {
+        if i < argc {
+            unsafe { get_arg(argv, i) }
+        } else {
+            None
+        }
+    };
+    let mut i = if arg_at(1) == Some(b"--") { 2 } else { 1 };
+    let mut ret = 0;
+    loop {
+        let arg = arg_at(i);
+        let fd = open_input(name, arg.unwrap_or(b"-"));
+        if fd < 0 {
+            ret = 1;
+        } else {
+            let mut crc = if posix { 0 } else { !0u32 };
+            let mut size = 0u64;
+            feed(fd, |b| {
+                size += b.len() as u64;
+                for &c in b {
+                    crc = crc_byte(crc, c, posix);
+                }
+            });
+            if posix {
+                let mut n = size;
+                while n > 0 {
+                    crc = crc_byte(crc, n as u8, true);
+                    n >>= 8;
+                }
+                io::write_num(1, !crc as u64);
+                io::write_str(1, b" ");
+                io::write_num(1, size);
+            } else {
+                let mut h = [0u8; 8];
+                hex(&(!crc).to_be_bytes(), &mut h);
+                io::write_all(1, &h);
+            }
+            if let Some(path) = arg {
+                io::write_str(1, b" ");
+                io::write_all(1, path);
+            }
+            io::write_str(1, b"\n");
+        }
+        close_input(fd);
+        i += 1;
+        if i >= argc {
+            return ret;
+        }
+    }
+}
+
+/// Add byte `b` to `crc`: MSB first for POSIX cksum, else reflected (zlib).
+fn crc_byte(mut crc: u32, b: u8, posix: bool) -> u32 {
+    if posix {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c11db7 } else { 0 };
+        }
+    } else {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
+        }
+    }
+    crc
+}
+
+/// cksum - POSIX CRC checksum and byte count
 pub fn cksum(argc: i32, argv: *const *const u8) -> i32 {
-    sha256sum(argc, argv)
+    crc_main(argc, argv, b"cksum", true)
 }
+
+/// crc32 - zlib CRC-32 checksum
 pub fn crc32(argc: i32, argv: *const *const u8) -> i32 {
-    sha256sum(argc, argv)
+    crc_main(argc, argv, b"crc32", false)
 }
 
 #[cfg(test)]
