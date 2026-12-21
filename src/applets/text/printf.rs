@@ -47,6 +47,10 @@ fn decode_escape(s: &[u8], mut i: usize, out: &mut Vec<u8>) -> (usize, bool) {
             out.push(0x08);
             (i + 1, false)
         }
+        b'e' => {
+            out.push(0x1b);
+            (i + 1, false)
+        }
         b'f' => {
             out.push(0x0c);
             (i + 1, false)
@@ -104,9 +108,9 @@ fn decode_escape(s: &[u8], mut i: usize, out: &mut Vec<u8>) -> (usize, bool) {
     }
 }
 
-/// Interpret all escape sequences in `s` (used for the `%b` conversion),
+/// Interpret all escape sequences in `s` (used for `%b` and `echo -e`),
 /// appending decoded bytes to `out`. Returns true if a `\c` was seen.
-fn unescape_all(s: &[u8], out: &mut Vec<u8>) -> bool {
+pub(super) fn unescape_all(s: &[u8], out: &mut Vec<u8>) -> bool {
     let mut i = 0;
     while i < s.len() {
         if s[i] == b'\\' {

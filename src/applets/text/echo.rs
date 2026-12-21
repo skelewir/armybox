@@ -5,12 +5,13 @@
 
 use crate::applets::get_arg;
 use crate::io;
+use alloc::vec::Vec;
 
 /// echo - display a line of text
 ///
 /// # Synopsis
 /// ```text
-/// echo [-n] [string...]
+/// echo [-neE] [string...]
 /// ```
 ///
 /// # Description
@@ -18,34 +19,58 @@ use crate::io;
 ///
 /// # Options
 /// - `-n`: Do not output the trailing newline
+/// - `-e`: Interpret backslash escapes (`\\c` stops all output)
+/// - `-E`: Do not interpret backslash escapes (default)
 ///
 /// # Exit Status
 /// - 0: Success (always)
 pub fn echo(argc: i32, argv: *const *const u8) -> i32 {
     let mut newline = true;
+    let mut escapes = false;
     let mut start = 1;
 
-    if argc > 1 {
-        if let Some(arg) = unsafe { get_arg(argv, 1) } {
-            if arg == b"-n" {
-                newline = false;
-                start = 2;
+    // Like BusyBox and GNU: leading words made only of n, e and E letters.
+    while start < argc {
+        match unsafe { get_arg(argv, start) } {
+            Some(arg)
+                if arg.len() > 1
+                    && arg[0] == b'-'
+                    && arg[1..].iter().all(|c| b"neE".contains(c)) =>
+            {
+                for &c in &arg[1..] {
+                    match c {
+                        b'n' => newline = false,
+                        b'e' => escapes = true,
+                        _ => escapes = false,
+                    }
+                }
+            }
+            _ => break,
+        }
+        start += 1;
+    }
+
+    let mut out = Vec::new();
+    for i in start..argc {
+        if i > start {
+            out.push(b' ');
+        }
+        if let Some(arg) = unsafe { get_arg(argv, i) } {
+            if escapes {
+                if super::printf::unescape_all(arg, &mut out) {
+                    io::write_all(1, &out);
+                    return 0;
+                }
+            } else {
+                out.extend_from_slice(arg);
             }
         }
     }
 
-    for i in start..argc {
-        if i > start {
-            io::write_str(1, b" ");
-        }
-        if let Some(arg) = unsafe { get_arg(argv, i) } {
-            io::write_all(1, arg);
-        }
-    }
-
     if newline {
-        io::write_str(1, b"\n");
+        out.push(b'\n');
     }
+    io::write_all(1, &out);
     0
 }
 

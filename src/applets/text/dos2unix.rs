@@ -9,17 +9,22 @@ use crate::io;
 ///
 /// # Synopsis
 /// ```text
-/// dos2unix file...
+/// dos2unix [file...]
 /// ```
 ///
 /// # Description
 /// Convert DOS/Windows line endings (CRLF) to Unix line endings (LF).
-/// Files are modified in place.
+/// Files are modified in place; with no file, convert stdin to stdout.
 ///
 /// # Exit Status
 /// - 0: Success
 /// - >0: An error occurred
 pub fn dos2unix(argc: i32, argv: *const *const u8) -> i32 {
+    #[cfg(feature = "alloc")]
+    if (1..argc).all(|i| unsafe { get_arg(argv, i) }.is_some_and(|p| p.first() == Some(&b'-'))) {
+        io::write_all(1, &convert(&io::read_all(0)));
+        return 0;
+    }
     for i in 1..argc {
         if let Some(path) = unsafe { get_arg(argv, i) } {
             if path.len() > 0 && path[0] != b'-' {
@@ -38,17 +43,19 @@ pub fn dos2unix(argc: i32, argv: *const *const u8) -> i32 {
                         continue;
                     }
 
-                    for &c in &content {
-                        if c != b'\r' {
-                            io::write_all(fd, &[c]);
-                        }
-                    }
+                    io::write_all(fd, &convert(&content));
                     io::close(fd);
                 }
             }
         }
     }
     0
+}
+
+/// Drop every CR (as BusyBox does).
+#[cfg(feature = "alloc")]
+fn convert(content: &[u8]) -> alloc::vec::Vec<u8> {
+    content.iter().copied().filter(|&c| c != b'\r').collect()
 }
 
 #[cfg(test)]

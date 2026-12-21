@@ -11,7 +11,7 @@ use crate::sys;
 ///
 /// # Synopsis
 /// ```text
-/// cat [-u] [file...]
+/// cat [-unbsvteAET] [file...]
 /// ```
 ///
 /// # Description
@@ -20,50 +20,79 @@ use crate::sys;
 ///
 /// # Options
 /// - `-u`: Write bytes unbuffered (no-op, always unbuffered in this implementation)
+/// - `-n`: Number all output lines
+/// - `-b`: Number non-empty output lines (overrides `-n`)
+/// - `-s`: Squeeze repeated empty lines into one
+/// - `-v`: Show non-printing characters as `^X` and `M-X`
+/// - `-E`: Show `$` at the end of each line
+/// - `-T`: Show tabs as `^I`
+/// - `-e`: Same as `-vE`; `-t`: same as `-vT`; `-A`: same as `-vET`
 ///
 /// # Exit Status
 /// - 0: All files read successfully
-/// - >0: An error occurred
+/// - 1: A file could not be read
+/// - 2: Invalid option
 pub fn cat(argc: i32, argv: *const *const u8) -> i32 {
-    if argc < 2 {
-        // Read from stdin
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = io::read(0, &mut buf);
-            if n <= 0 {
-                break;
-            }
-            io::write_all(1, &buf[..n as usize]);
-        }
-        return 0;
-    }
-
-    let mut exit_code = 0;
-
+    let mut f = Flags::default();
+    let mut opts_done = false;
+    let mut nfiles = 0;
     for i in 1..argc {
-        let path = match unsafe { get_arg(argv, i) } {
-            Some(p) => p,
-            None => continue,
+        let arg = unsafe { get_arg(argv, i) }.unwrap_or(b"");
+        if opts_done || arg.len() < 2 || arg[0] != b'-' {
+            nfiles += 1;
+            continue;
+        }
+        if arg == b"--" {
+            opts_done = true;
+            continue;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'u' => {}
+                b'n' => f.number = true,
+                b'b' => f.nonblank = true,
+                b's' => f.squeeze = true,
+                b'v' => f.nonprint = true,
+                b'E' => f.ends = true,
+                b'T' => f.tabs = true,
+                b'e' => (f.nonprint, f.ends) = (true, true),
+                b't' => (f.nonprint, f.tabs) = (true, true),
+                b'A' => (f.nonprint, f.ends, f.tabs) = (true, true, true),
+                _ => {
+                    io::write_str(2, b"cat: invalid option -- '");
+                    io::write_all(2, &[c]);
+                    io::write_str(2, b"'\n");
+                    return 2;
+                }
+            }
+        }
+    }
+    let plain = !(f.number || f.nonblank || f.squeeze || f.nonprint || f.ends || f.tabs);
+
+    let mut st = State {
+        line: 0,
+        bol: true,
+        blank: false,
+    };
+    let mut exit_code = 0;
+    let mut opts_done = false;
+    for i in 1..argc.max(2) {
+        let path = if nfiles == 0 {
+            b"-" as &[u8]
+        } else {
+            let arg = unsafe { get_arg(argv, i) }.unwrap_or(b"");
+            if !opts_done && arg.len() > 1 && arg[0] == b'-' {
+                opts_done = arg == b"--";
+                continue;
+            }
+            arg
         };
 
-        // Skip -u option (unbuffered, always true for us)
-        if path == b"-u" {
-            continue;
-        }
-
-        if path == b"-" {
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = io::read(0, &mut buf);
-                if n <= 0 {
-                    break;
-                }
-                io::write_all(1, &buf[..n as usize]);
-            }
-            continue;
-        }
-
-        let fd = io::open(path, libc::O_RDONLY, 0);
+        let fd = if path == b"-" {
+            0
+        } else {
+            io::open(path, libc::O_RDONLY, 0)
+        };
         if fd < 0 {
             sys::perror(path);
             exit_code = 1;
@@ -76,11 +105,104 @@ pub fn cat(argc: i32, argv: *const *const u8) -> i32 {
             if n <= 0 {
                 break;
             }
-            io::write_all(1, &buf[..n as usize]);
+            if plain {
+                io::write_all(1, &buf[..n as usize]);
+            } else {
+                format(&buf[..n as usize], &f, &mut st);
+            }
         }
-        io::close(fd);
+        if fd != 0 {
+            io::close(fd);
+        }
+        if nfiles == 0 {
+            break;
+        }
     }
     exit_code
+}
+
+#[derive(Default)]
+struct Flags {
+    number: bool,
+    nonblank: bool,
+    squeeze: bool,
+    nonprint: bool,
+    ends: bool,
+    tabs: bool,
+}
+
+/// Line state, kept across files like GNU and BusyBox cat.
+struct State {
+    line: u64,
+    bol: bool,
+    blank: bool,
+}
+
+/// Write `data` with the -n/-b/-s/-v/-E/-T transformations.
+fn format(data: &[u8], f: &Flags, st: &mut State) {
+    let mut out = [0u8; 4096];
+    let mut o = 0;
+    for &c in data {
+        // Worst case per byte: a line number (20 digits + tab) and "M-^?".
+        if o + 32 > out.len() {
+            io::write_all(1, &out[..o]);
+            o = 0;
+        }
+        if st.bol {
+            let empty = c == b'\n';
+            if empty && f.squeeze && st.blank {
+                continue;
+            }
+            st.blank = empty;
+            if (f.nonblank && !empty) || (f.number && !f.nonblank) {
+                st.line += 1;
+                let mut d = [b' '; 20];
+                let mut k = d.len();
+                let mut n = st.line;
+                loop {
+                    k -= 1;
+                    d[k] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let s = &d[k.min(d.len() - 6)..];
+                out[o..o + s.len()].copy_from_slice(s);
+                o += s.len();
+                out[o] = b'\t';
+                o += 1;
+            }
+        }
+        st.bol = c == b'\n';
+        let mut c = c;
+        if c == b'\n' {
+            if f.ends {
+                out[o] = b'$';
+                o += 1;
+            }
+        } else if c == b'\t' {
+            if f.tabs {
+                out[o] = b'^';
+                o += 1;
+                c = b'I';
+            }
+        } else if f.nonprint {
+            if c >= 0x80 {
+                out[o..o + 2].copy_from_slice(b"M-");
+                o += 2;
+                c -= 0x80;
+            }
+            if c < 0x20 || c == 0x7f {
+                out[o] = b'^';
+                o += 1;
+                c ^= 0x40;
+            }
+        }
+        out[o] = c;
+        o += 1;
+    }
+    io::write_all(1, &out[..o]);
 }
 
 #[cfg(test)]

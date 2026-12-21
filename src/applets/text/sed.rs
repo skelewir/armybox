@@ -652,7 +652,15 @@ fn resolve_label(cmds: &[Command], name: &Option<Vec<u8>>) -> usize {
     }
 }
 
-fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &mut Vec<u8>) {
+/// `nonl`: the input does not end with a newline; like GNU and BusyBox, the
+/// last line is then printed without one too.
+fn run_program(
+    lines: &[Vec<u8>],
+    cmds: &mut [Command],
+    autoprint: bool,
+    nonl: bool,
+    out: &mut Vec<u8>,
+) {
     for c in cmds.iter_mut() {
         // GNU `0,/re/` ranges are active from line 1, so their end address can
         // fire on the very first line. Mark them active up front.
@@ -661,6 +669,7 @@ fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &m
     let mut hold: Vec<u8> = Vec::new();
     let total = lines.len();
     let mut next_idx = 0usize;
+    let mut last_end = 0; // out.len() after the last line's pattern space
     'outer: loop {
         if next_idx >= total {
             break;
@@ -708,6 +717,9 @@ fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &m
                 Cmd::Print => {
                     out.extend_from_slice(&ps);
                     out.push(b'\n');
+                    if is_last {
+                        last_end = out.len();
+                    }
                 }
                 Cmd::LineNum => {
                     push_num(out, line_no as u64);
@@ -735,6 +747,9 @@ fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &m
                         if *print {
                             out.extend_from_slice(&ps);
                             out.push(b'\n');
+                            if is_last {
+                                last_end = out.len();
+                            }
                         }
                     }
                 }
@@ -769,6 +784,9 @@ fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &m
                     if autoprint {
                         out.extend_from_slice(&ps);
                         out.push(b'\n');
+                        if is_last {
+                            last_end = out.len();
+                        }
                     }
                     if next_idx >= total {
                         deleted = true;
@@ -830,6 +848,9 @@ fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &m
         if autoprint && !deleted {
             out.extend_from_slice(&ps);
             out.push(b'\n');
+            if is_last {
+                last_end = out.len();
+            }
         }
         for a in &append_q {
             out.extend_from_slice(a);
@@ -837,6 +858,9 @@ fn run_program(lines: &[Vec<u8>], cmds: &mut [Command], autoprint: bool, out: &m
         if quit {
             break 'outer;
         }
+    }
+    if nonl && last_end == out.len() {
+        out.pop();
     }
 }
 
@@ -1019,7 +1043,8 @@ pub fn sed(argc: i32, argv: *const *const u8) -> i32 {
             };
             let lines = split_lines(&data);
             let mut out: Vec<u8> = Vec::new();
-            run_program(&lines, &mut cmds, autoprint, &mut out);
+            let nonl = data.last().is_some_and(|&c| c != b'\n');
+            run_program(&lines, &mut cmds, autoprint, nonl, &mut out);
 
             // Backup (`-i.bak`): copy the original before touching it.
             if let Some(suf) = &inplace_suffix {
@@ -1064,6 +1089,10 @@ pub fn sed(argc: i32, argv: *const *const u8) -> i32 {
         data = io::read_all(0);
     } else {
         for f in &files {
+            // A file without a final newline still ends its last line.
+            if data.last().is_some_and(|&c| c != b'\n') {
+                data.push(b'\n');
+            }
             if *f == b"-" {
                 let v = io::read_all(0);
                 data.extend_from_slice(&v);
@@ -1083,7 +1112,8 @@ pub fn sed(argc: i32, argv: *const *const u8) -> i32 {
 
     let lines = split_lines(&data);
     let mut out: Vec<u8> = Vec::new();
-    run_program(&lines, &mut cmds, autoprint, &mut out);
+    let nonl = data.last().is_some_and(|&c| c != b'\n');
+    run_program(&lines, &mut cmds, autoprint, nonl, &mut out);
     let n = io::write_all(1, &out);
     if n != out.len() as isize {
         io::write_str(2, b"sed: write error\n");

@@ -8,7 +8,7 @@ use std::fs;
 /// POSIX: "The sed utility is a stream editor"
 #[test]
 fn posix_sed_basic_substitute() {
-    let result = run_with_stdin(&["sed", "s/hello/world/"], b"hello there");
+    let result = run_with_stdin(&["sed", "s/hello/world/"], b"hello there\n");
     assert_success(&result);
     assert_eq!(result.1, "world there\n");
 }
@@ -16,7 +16,7 @@ fn posix_sed_basic_substitute() {
 /// POSIX: sed global substitution
 #[test]
 fn posix_sed_global_substitute() {
-    let result = run_with_stdin(&["sed", "s/a/b/g"], b"aaa");
+    let result = run_with_stdin(&["sed", "s/a/b/g"], b"aaa\n");
     assert_success(&result);
     assert_eq!(result.1, "bbb\n");
 }
@@ -32,7 +32,7 @@ fn posix_sed_suppress() {
 /// POSIX: sed -e multiple expressions
 #[test]
 fn posix_sed_multiple_expr() {
-    let result = run_with_stdin(&["sed", "-e", "s/a/b/", "-e", "s/c/d/"], b"abc");
+    let result = run_with_stdin(&["sed", "-e", "s/a/b/", "-e", "s/c/d/"], b"abc\n");
     assert_success(&result);
     assert_eq!(result.1, "bbd\n");
 }
@@ -44,7 +44,7 @@ fn posix_sed_script_file() {
     let script = dir.path().join("script");
     fs::write(&script, "s/hello/world/").unwrap();
 
-    let result = run_with_stdin(&["sed", "-f", script.to_str().unwrap()], b"hello");
+    let result = run_with_stdin(&["sed", "-f", script.to_str().unwrap()], b"hello\n");
     assert_success(&result);
     assert_eq!(result.1, "world\n");
 }
@@ -68,7 +68,7 @@ fn posix_sed_print() {
 /// POSIX: sed address range
 #[test]
 fn posix_sed_address_range() {
-    let result = run_with_stdin(&["sed", "2,3s/x/y/"], b"x\nx\nx\nx");
+    let result = run_with_stdin(&["sed", "2,3s/x/y/"], b"x\nx\nx\nx\n");
     assert_success(&result);
     assert_eq!(result.1, "x\ny\ny\nx\n");
 }
@@ -76,7 +76,7 @@ fn posix_sed_address_range() {
 /// POSIX: sed line number address
 #[test]
 fn posix_sed_line_address() {
-    let result = run_with_stdin(&["sed", "2s/old/new/"], b"old\nold\nold");
+    let result = run_with_stdin(&["sed", "2s/old/new/"], b"old\nold\nold\n");
     assert_success(&result);
     assert_eq!(result.1, "old\nnew\nold\n");
 }
@@ -84,7 +84,7 @@ fn posix_sed_line_address() {
 /// POSIX: sed last line address $
 #[test]
 fn posix_sed_last_line() {
-    let result = run_with_stdin(&["sed", "$s/x/y/"], b"x\nx\nx");
+    let result = run_with_stdin(&["sed", "$s/x/y/"], b"x\nx\nx\n");
     assert_success(&result);
     assert_eq!(result.1, "x\nx\ny\n");
 }
@@ -94,7 +94,7 @@ fn posix_sed_last_line() {
 fn posix_sed_regex_address() {
     let result = run_with_stdin(
         &["sed", "/^hello/s/world/there/"],
-        b"hello world\ngoodbye world",
+        b"hello world\ngoodbye world\n",
     );
     assert_success(&result);
     assert_eq!(result.1, "hello there\ngoodbye world\n");
@@ -131,7 +131,7 @@ fn posix_sed_change() {
 fn posix_sed_from_file() {
     let dir = setup_test_env();
     let input = dir.path().join("input");
-    fs::write(&input, "hello world").unwrap();
+    fs::write(&input, "hello world\n").unwrap();
 
     let result = run(&["sed", "s/hello/goodbye/", input.to_str().unwrap()]);
     assert_success(&result);
@@ -155,7 +155,7 @@ fn posix_sed_exit_error() {
 /// POSIX: sed substitute with delimiter
 #[test]
 fn posix_sed_alternate_delimiter() {
-    let result = run_with_stdin(&["sed", "s|/path/to|/new/path|"], b"/path/to/file");
+    let result = run_with_stdin(&["sed", "s|/path/to|/new/path|"], b"/path/to/file\n");
     assert_success(&result);
     assert_eq!(result.1, "/new/path/file\n");
 }
@@ -163,7 +163,7 @@ fn posix_sed_alternate_delimiter() {
 /// POSIX: sed backreferences
 #[test]
 fn posix_sed_backreference() {
-    let result = run_with_stdin(&["sed", r"s/\(hello\)/[\1]/"], b"hello world");
+    let result = run_with_stdin(&["sed", r"s/\(hello\)/[\1]/"], b"hello world\n");
     assert_success(&result);
     assert_eq!(result.1, "[hello] world\n");
 }
@@ -171,7 +171,7 @@ fn posix_sed_backreference() {
 /// POSIX: sed & replacement
 #[test]
 fn posix_sed_ampersand() {
-    let result = run_with_stdin(&["sed", "s/hello/[&]/"], b"hello");
+    let result = run_with_stdin(&["sed", "s/hello/[&]/"], b"hello\n");
     assert_success(&result);
     assert_eq!(result.1, "[hello]\n");
 }
@@ -195,7 +195,7 @@ fn posix_sed_next() {
 /// POSIX: sed y transform
 #[test]
 fn posix_sed_transform() {
-    let result = run_with_stdin(&["sed", "y/abc/xyz/"], b"aabbcc");
+    let result = run_with_stdin(&["sed", "y/abc/xyz/"], b"aabbcc\n");
     assert_success(&result);
     assert_eq!(result.1, "xxyyzz\n");
 }
@@ -203,7 +203,7 @@ fn posix_sed_transform() {
 /// POSIX: branch/test loop collapses repeated matches (`:a;s/aa/a/;ta`)
 #[test]
 fn posix_sed_branch_loop() {
-    let result = run_with_stdin(&["sed", ":a;s/aa/a/;ta"], b"aaaa");
+    let result = run_with_stdin(&["sed", ":a;s/aa/a/;ta"], b"aaaa\n");
     assert_success(&result);
     assert_eq!(result.1, "a\n");
 }
@@ -211,7 +211,7 @@ fn posix_sed_branch_loop() {
 /// POSIX: N appends the next line into the pattern space
 #[test]
 fn posix_sed_next_append() {
-    let result = run_with_stdin(&["sed", "N;s/\\n/ /"], b"a\nb");
+    let result = run_with_stdin(&["sed", "N;s/\\n/ /"], b"a\nb\n");
     assert_success(&result);
     assert_eq!(result.1, "a b\n");
 }
@@ -227,7 +227,7 @@ fn posix_sed_next_meaningful() {
 /// POSIX: interval expression {n,m} matches greedily within bounds
 #[test]
 fn posix_sed_interval() {
-    let result = run_with_stdin(&["sed", "-E", "s/a{2,3}/X/"], b"aaaa");
+    let result = run_with_stdin(&["sed", "-E", "s/a{2,3}/X/"], b"aaaa\n");
     assert_success(&result);
     assert_eq!(result.1, "Xa\n");
 }
@@ -235,7 +235,7 @@ fn posix_sed_interval() {
 /// POSIX: ERE alternation with -E
 #[test]
 fn posix_sed_ere_alternation() {
-    let result = run_with_stdin(&["sed", "-E", "s/cat|dog/pet/g"], b"cat and dog");
+    let result = run_with_stdin(&["sed", "-E", "s/cat|dog/pet/g"], b"cat and dog\n");
     assert_success(&result);
     assert_eq!(result.1, "pet and pet\n");
 }
@@ -243,7 +243,7 @@ fn posix_sed_ere_alternation() {
 /// POSIX: s///N replaces only the Nth match
 #[test]
 fn posix_sed_subst_nth() {
-    let result = run_with_stdin(&["sed", "s/o/0/2"], b"foo boo");
+    let result = run_with_stdin(&["sed", "s/o/0/2"], b"foo boo\n");
     assert_success(&result);
     assert_eq!(result.1, "fo0 boo\n");
 }
@@ -251,7 +251,7 @@ fn posix_sed_subst_nth() {
 /// GNU extension: s///I is case-insensitive
 #[test]
 fn posix_sed_subst_icase() {
-    let result = run_with_stdin(&["sed", "s/hello/hi/I"], b"HELLO world");
+    let result = run_with_stdin(&["sed", "s/hello/hi/I"], b"HELLO world\n");
     assert_success(&result);
     assert_eq!(result.1, "hi world\n");
 }
@@ -267,7 +267,7 @@ fn posix_sed_negation() {
 /// POSIX: `{ }` block scoped to an address applies to all inner commands
 #[test]
 fn posix_sed_brace_group() {
-    let result = run_with_stdin(&["sed", "/foo/{s/foo/XXX/;s/o/Y/}"], b"foo\nbar");
+    let result = run_with_stdin(&["sed", "/foo/{s/foo/XXX/;s/o/Y/}"], b"foo\nbar\n");
     assert_success(&result);
     assert_eq!(result.1, "XXX\nbar\n");
 }
@@ -275,7 +275,7 @@ fn posix_sed_brace_group() {
 /// POSIX: hold-space commands reverse the input (`tac` idiom)
 #[test]
 fn posix_sed_hold_reverse() {
-    let result = run_with_stdin(&["sed", "-n", "1!G;h;$p"], b"a\nb\nc");
+    let result = run_with_stdin(&["sed", "-n", "1!G;h;$p"], b"a\nb\nc\n");
     assert_success(&result);
     assert_eq!(result.1, "c\nb\na\n");
 }
@@ -304,7 +304,7 @@ fn posix_sed_undefined_label() {
 /// GNU 0,/re/ range is active from line 1 and ends at the first match
 #[test]
 fn posix_sed_zero_range() {
-    let result = run_with_stdin(&["sed", "0,/b/d"], b"a\nb\nc");
+    let result = run_with_stdin(&["sed", "0,/b/d"], b"a\nb\nc\n");
     assert_success(&result);
     assert_eq!(result.1, "c\n");
 }
@@ -314,13 +314,13 @@ fn posix_sed_zero_range() {
 fn posix_sed_inplace_backup() {
     let dir = setup_test_env();
     let file = dir.path().join("bakfile");
-    fs::write(&file, "hello").unwrap();
+    fs::write(&file, "hello\n").unwrap();
 
     let result = run(&["sed", "-i.bak", "s/hello/world/", file.to_str().unwrap()]);
     if result.0 == 0 {
         assert_eq!(fs::read_to_string(&file).unwrap(), "world\n");
         let bak = dir.path().join("bakfile.bak");
-        assert_eq!(fs::read_to_string(&bak).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "hello\n");
     }
 }
 
@@ -329,7 +329,7 @@ fn posix_sed_inplace_backup() {
 fn posix_sed_inplace() {
     let dir = setup_test_env();
     let file = dir.path().join("testfile");
-    fs::write(&file, "hello").unwrap();
+    fs::write(&file, "hello\n").unwrap();
 
     let result = run(&["sed", "-i", "s/hello/world/", file.to_str().unwrap()]);
     // -i may not be POSIX standard but is commonly supported

@@ -11,51 +11,110 @@ use crate::sys;
 ///
 /// # Synopsis
 /// ```text
-/// seq [first [increment]] last
+/// seq [-w] [-s SEP] [first [increment]] last
 /// ```
 ///
 /// # Description
 /// Print numbers from FIRST to LAST, in steps of INCREMENT.
 /// If FIRST or INCREMENT is omitted, it defaults to 1.
 ///
+/// # Options
+/// - `-s SEP`: Separate the numbers with SEP (default newline)
+/// - `-w`: Pad the numbers with leading zeros to equal width
+///
 /// # Exit Status
 /// - 0: Success
-/// - >0: An error occurred
+/// - &gt;0: An error occurred
 pub fn seq(argc: i32, argv: *const *const u8) -> i32 {
-    let (first, last, incr) = match argc {
-        2 => {
-            let last = sys::parse_i64(unsafe { get_arg(argv, 1).unwrap() }).unwrap_or(1);
-            (1i64, last, 1i64)
+    let (mut sep, mut equal) = (b"\n" as &[u8], false);
+    let mut nums = [0i64; 3];
+    let mut n_nums = 0;
+    let mut i = 1;
+    while i < argc {
+        let arg = unsafe { get_arg(argv, i) }.unwrap_or(b"");
+        i += 1;
+        // An option starts with '-' and a letter; "-5" is a number.
+        if arg.len() > 1 && arg[0] == b'-' && arg[1].is_ascii_alphabetic() {
+            for (k, &c) in arg.iter().enumerate().skip(1) {
+                match c {
+                    b'w' => equal = true,
+                    b's' => {
+                        sep = if k + 1 < arg.len() {
+                            &arg[k + 1..]
+                        } else {
+                            i += 1;
+                            unsafe { get_arg(argv, i - 1) }.unwrap_or(b"")
+                        };
+                        break;
+                    }
+                    _ => {
+                        io::write_str(2, b"usage: seq [-w] [-s SEP] [first [increment]] last\n");
+                        return 2;
+                    }
+                }
+            }
+        } else if n_nums < 3 {
+            nums[n_nums] = sys::parse_i64(arg).unwrap_or(1);
+            n_nums += 1;
         }
-        3 => {
-            let first = sys::parse_i64(unsafe { get_arg(argv, 1).unwrap() }).unwrap_or(1);
-            let last = sys::parse_i64(unsafe { get_arg(argv, 2).unwrap() }).unwrap_or(1);
-            (first, last, 1)
-        }
-        _ if argc >= 4 => {
-            let first = sys::parse_i64(unsafe { get_arg(argv, 1).unwrap() }).unwrap_or(1);
-            let incr = sys::parse_i64(unsafe { get_arg(argv, 2).unwrap() }).unwrap_or(1);
-            let last = sys::parse_i64(unsafe { get_arg(argv, 3).unwrap() }).unwrap_or(1);
-            (first, last, incr)
-        }
+    }
+    let (first, last, incr) = match n_nums {
+        1 => (1i64, nums[0], 1i64),
+        2 => (nums[0], nums[1], 1),
+        3 => (nums[0], nums[2], nums[1]),
         _ => (1, 10, 1),
     };
 
+    // -w: the width of the wider of FIRST and LAST, sign included.
+    let width = if equal {
+        fmt(first, 0, &mut [0; 24])
+            .len()
+            .max(fmt(last, 0, &mut [0; 24]).len())
+    } else {
+        0
+    };
+    let mut buf = [0u8; 24];
     let mut n = first;
-    if incr > 0 {
-        while n <= last {
-            io::write_signed(1, n);
-            io::write_str(1, b"\n");
-            n += incr;
+    let mut any = false;
+    while (incr > 0 && n <= last) || (incr < 0 && n >= last) {
+        if any {
+            io::write_all(1, sep);
         }
-    } else if incr < 0 {
-        while n >= last {
-            io::write_signed(1, n);
-            io::write_str(1, b"\n");
-            n += incr;
+        io::write_all(1, fmt(n, width, &mut buf));
+        any = true;
+        match n.checked_add(incr) {
+            Some(v) => n = v,
+            None => break,
         }
     }
+    if any {
+        io::write_str(1, b"\n");
+    }
     0
+}
+
+/// Format `n` in `buf`, zero-padded after the sign to `width` bytes.
+fn fmt(n: i64, width: usize, buf: &mut [u8; 24]) -> &[u8] {
+    let mut k = buf.len();
+    let mut m = n.unsigned_abs();
+    loop {
+        k -= 1;
+        buf[k] = b'0' + (m % 10) as u8;
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    let sign = (n < 0) as usize;
+    while buf.len() - k + sign < width {
+        k -= 1;
+        buf[k] = b'0';
+    }
+    if n < 0 {
+        k -= 1;
+        buf[k] = b'-';
+    }
+    &buf[k..]
 }
 
 #[cfg(test)]

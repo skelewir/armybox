@@ -5,6 +5,7 @@
 
 use crate::applets::get_arg;
 use crate::io;
+use crate::sys;
 
 /// tac - concatenate and print files in reverse
 ///
@@ -19,42 +20,49 @@ use crate::io;
 ///
 /// # Exit Status
 /// - 0: Success
-/// - >0: An error occurred
+/// - &gt;0: An error occurred
 pub fn tac(argc: i32, argv: *const *const u8) -> i32 {
     #[cfg(feature = "alloc")]
     {
         use alloc::vec::Vec;
 
-        for i in 1..argc {
-            if let Some(path) = unsafe { get_arg(argv, i) } {
-                if path.len() > 0 && path[0] != b'-' {
-                    let fd = io::open(path, libc::O_RDONLY, 0);
-                    if fd >= 0 {
-                        let content = io::read_all(fd);
-                        io::close(fd);
-
-                        let lines: Vec<&[u8]> = content.split(|&c| c == b'\n').collect();
-                        for line in lines.iter().rev() {
-                            if !line.is_empty() {
-                                io::write_all(1, line);
-                                io::write_str(1, b"\n");
-                            }
-                        }
-                    }
-                }
+        let mut exit_code = 0;
+        for i in 1..argc.max(2) {
+            let path = if argc < 2 {
+                b"-" as &[u8]
+            } else {
+                unsafe { get_arg(argv, i) }.unwrap_or(b"")
+            };
+            let fd = if path == b"-" {
+                0
+            } else {
+                io::open(path, libc::O_RDONLY, 0)
+            };
+            if fd < 0 {
+                io::write_str(2, b"tac: ");
+                sys::perror(path);
+                exit_code = 1;
+                continue;
             }
-        }
-
-        if argc < 2 {
-            let content = io::read_all(0);
-            let lines: Vec<&[u8]> = content.split(|&c| c == b'\n').collect();
-            for line in lines.iter().rev() {
-                if !line.is_empty() {
-                    io::write_all(1, line);
-                    io::write_str(1, b"\n");
-                }
+            let data = io::read_all(fd);
+            if fd != 0 {
+                io::close(fd);
             }
+
+            // A line ends after its newline; the last one may have none.
+            let mut out = Vec::with_capacity(data.len());
+            let mut end = data.len();
+            while end > 0 {
+                let start = data[..end - 1]
+                    .iter()
+                    .rposition(|&c| c == b'\n')
+                    .map_or(0, |p| p + 1);
+                out.extend_from_slice(&data[start..end]);
+                end = start;
+            }
+            io::write_all(1, &out);
         }
+        exit_code
     }
 
     #[cfg(not(feature = "alloc"))]
@@ -62,8 +70,6 @@ pub fn tac(argc: i32, argv: *const *const u8) -> i32 {
         io::write_str(2, b"tac: requires alloc feature\n");
         return 1;
     }
-
-    0
 }
 
 #[cfg(test)]
