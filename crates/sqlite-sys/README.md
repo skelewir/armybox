@@ -10,9 +10,9 @@ Rust code (`src/applets/misc/sqlite3/`), not SQLite's `shell.c`.
 
 | Item    | Value |
 |---------|-------|
-| Version | 3.55.0 |
-| Source  | https://sqlite.org/2026/sqlite-amalgamation-3550000.zip |
-| SHA3-256 of zip | `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214` |
+| Version | libSQL 0.2.3 (SQLite 3.47.0) — size experiment |
+| Source  | https://github.com/tursodatabase/libsql `libsql-ffi/bundled/src/` at `ebdb7b6` |
+| SHA3-256 of zip | (git checkout, no zip) |
 | Files   | `sqlite3.c`, `sqlite3.h` |
 | License | Public domain (https://sqlite.org/copyright.html) |
 
