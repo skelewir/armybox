@@ -66,6 +66,7 @@ jobs:
 
   # Type widths differ across glibc, musl and Bionic (c_char, mode_t, off_t,
   # c_long, ...), so a change can build on x86_64 and break another target.
+  # cross supplies the target C compiler that the sqlite3 applet (SQLite) needs.
   cross-check:
     runs-on: ubuntu-latest
     strategy:
@@ -87,4 +88,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo check --workspace --lib --bins --release --target ${{ matrix.target }}
+      - run: cargo install cross --git https://github.com/cross-rs/cross
+      - run: cross check --workspace --lib --bins --release --target ${{ matrix.target }}

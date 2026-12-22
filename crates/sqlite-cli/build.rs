@@ -14,4 +14,8 @@ fn main() {
         .define("SQLITE_OMIT_LOAD_EXTENSION", None)
         .warnings(false)
         .compile("sqlite3");
+    // ceil()/floor() are in libm on glibc and Bionic; musl has them in libc.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+        println!("cargo:rustc-link-lib=m");
+    }
 }

@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `sqlite3` applet: the upstream SQLite 3.55.0 command-line shell. The
   amalgamation (`sqlite3.c`, `sqlite3.h`, `shell.c`) is vendored in
-  `crates/sqlite-cli` and compiled with a C compiler. Opt-in: the
-  `sqlite3` feature is not in `full`, because it adds about 2 MB and needs a
-  C cross-compiler for each target. No `.load` and no line editing.
+  `crates/sqlite-cli` and compiled with a C compiler. The `sqlite3` feature
+  is in `full`: it adds about 2 MB, and each target now needs a C compiler
+  (CI cross-check uses `cross` for this). No `.load` and no line editing.
 - `top` is now an interactive real-time process viewer instead of a one-shot
   `ps` wrapper. It is a port of BusyBox 1.36.1's `procps/top.c` for the
   configuration embedded systems ship (global CPU percentages, per-process

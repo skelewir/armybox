@@ -27,6 +27,7 @@ target is necessary. Build options:
 - `-Dmain=sqlite3_shell`: rename the CLI entry point.
 - `SQLITE_THREADSAFE=0`: no pthread dependency.
 - `SQLITE_OMIT_LOAD_EXTENSION`: no `dlopen()`; `.load` is not available.
+- Links `libm` on non-musl targets (`ceil()`, `floor()`).
 
 The shell has no readline/editline support: interactive input has no line
 editing or history.

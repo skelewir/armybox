@@ -1,7 +1,5 @@
 [workspace]
-members = [".", "crates/abp", "crates/zstd-nostd"]
-# Compiles C (SQLite): build it only when the "sqlite3" feature asks for it
-exclude = ["crates/sqlite-cli"]
+members = [".", "crates/abp", "crates/zstd-nostd", "crates/sqlite-cli"]
 
 [package]
 name = "armybox"
@@ -70,7 +68,7 @@ full = [
     "factor", "getconf", "getopt", "hash", "help", "hexdump", "iconv", "mcookie",
     "memeater", "mesg", "mix", "mkpasswd", "pwgen", "readelf", "screen",
     "terminal", "test", "time", "toybox", "ts", "tsort", "unicode", "uudecode",
-    "uuencode", "uuidgen", "which",
+    "uuencode", "uuidgen", "which", "sqlite3",
     # Editors
     "vi", "hexedit",
     # Init system
@@ -154,7 +152,7 @@ cat-misc = [
     "factor", "getconf", "getopt", "hash", "help", "hexdump", "iconv", "mcookie",
     "memeater", "mesg", "mix", "mkpasswd", "pwgen", "readelf", "screen",
     "terminal", "test", "time", "toybox", "ts", "tsort", "unicode", "uudecode",
-    "uuencode", "uuidgen", "which",
+    "uuencode", "uuidgen", "which", "sqlite3",
 ]
 
 # Text editors (vi, hexedit)
@@ -443,7 +441,7 @@ uudecode = []
 uuencode = []
 uuidgen = []
 which = []
-sqlite3 = ["dep:sqlite-cli"]  # SQLite CLI (vendored C); not in "full"
+sqlite3 = ["dep:sqlite-cli"]  # SQLite CLI (vendored C; needs a target C compiler)
 
 # --- Editors ---
 vi = []            # includes view alias

@@ -311,7 +311,7 @@ mod package;
 use crate::io;
 
 /// Total number of applets
-pub const APPLET_COUNT: usize = 303;
+pub const APPLET_COUNT: usize = 304;
 
 /// Get argument as byte slice
 #[inline]
