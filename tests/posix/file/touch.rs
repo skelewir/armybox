@@ -129,8 +129,53 @@ fn posix_touch_date_string() {
     let file = dir.path().join("testfile");
     fs::write(&file, "content").unwrap();
 
-    // -d may vary by implementation
-    let result = run(&["touch", "-d", "2023-01-15 12:00:00", file.to_str().unwrap()]);
-    // Accept success or unsupported
-    let _ = result;
+    // Run in the temp dir: an ignored -d once created a file named after the date
+    let output = std::process::Command::new(get_armybox_path())
+        .args(["touch", "-d", "2023-01-15 12:00:00", "testfile"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// POSIX: touch -d with 'Z' (UTC) and a fraction sets the exact time
+#[test]
+fn posix_touch_date_string_utc() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = setup_test_env();
+    let file = dir.path().join("testfile");
+
+    let result = run(&[
+        "touch",
+        "-d",
+        "2023-01-15T12:00:00.5Z",
+        file.to_str().unwrap(),
+    ]);
+    assert_success(&result);
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!(meta.mtime(), 1_673_784_000);
+    assert_eq!(meta.mtime_nsec(), 500_000_000);
+
+    // Option-argument in the same argument
+    let result = run(&["touch", "-d2000-01-01T00:00:00Z", file.to_str().unwrap()]);
+    assert_success(&result);
+    assert_eq!(fs::metadata(&file).unwrap().mtime(), 946_684_800);
+}
+
+/// POSIX: touch -d with a bad date_time fails without creating the file
+#[test]
+fn posix_touch_date_string_invalid() {
+    let dir = setup_test_env();
+    let file = dir.path().join("testfile");
+    let result = run(&["touch", "-d", "2023-13-01T00:00:00", file.to_str().unwrap()]);
+    assert_eq!(result.0, 1);
+    assert!(!file.exists());
+}
+
+/// POSIX: a missing option-argument is a usage error
+#[test]
+fn posix_touch_missing_option_argument() {
+    let result = run(&["touch", "-d"]);
+    assert_eq!(result.0, 2);
 }

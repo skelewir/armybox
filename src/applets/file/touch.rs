@@ -11,7 +11,7 @@ use crate::sys;
 ///
 /// # Synopsis
 /// ```text
-/// touch [-acm] [-r ref_file | -t time] file...
+/// touch [-acm] [-r ref_file | -t time | -d date_time] file...
 /// ```
 ///
 /// # Description
@@ -24,16 +24,20 @@ use crate::sys;
 /// - `-m`: Change only modification time
 /// - `-r ref_file`: Use timestamps from reference file
 /// - `-t time`: Use specified time (format: [[CC]YY]MMDDhhmm[.SS])
+/// - `-d date_time`: Use specified time (format: YYYY-MM-DDThh:mm:SS[.frac][Z])
 ///
 /// # Exit Status
 /// - 0: Success
-/// - >0: An error occurred
+/// - 1: An error occurred
+/// - 2: Missing option-argument
 pub fn touch(argc: i32, argv: *const *const u8) -> i32 {
     let mut access_only = false;
     let mut mod_only = false;
     let mut no_create = false;
     let mut ref_file: Option<&[u8]> = None;
     let mut time_str: Option<&[u8]> = None;
+    let mut date_str: Option<&[u8]> = None;
+    let mut usec: i64 = 0;
     let mut files_start = 1;
 
     // Parse options
@@ -50,14 +54,29 @@ pub fn touch(argc: i32, argv: *const *const u8) -> i32 {
                         b'a' => access_only = true,
                         b'c' => no_create = true,
                         b'm' => mod_only = true,
-                        b'r' => {
-                            i += 1;
-                            ref_file = unsafe { get_arg(argv, i as i32) };
-                            break;
-                        }
-                        b't' => {
-                            i += 1;
-                            time_str = unsafe { get_arg(argv, i as i32) };
+                        opt @ (b'd' | b'r' | b't') => {
+                            // Option-argument: rest of this arg, else the next arg
+                            let val = if j + 1 < arg.len() {
+                                Some(&arg[j + 1..])
+                            } else {
+                                i += 1;
+                                if i < argc as usize {
+                                    unsafe { get_arg(argv, i as i32) }
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(val) = val else {
+                                io::write_str(2, b"touch: option requires an argument -- ");
+                                io::write_all(2, &[opt]);
+                                io::write_str(2, b"\n");
+                                return 2;
+                            };
+                            match opt {
+                                b'd' => date_str = Some(val),
+                                b'r' => ref_file = Some(val),
+                                _ => time_str = Some(val),
+                            }
                             break;
                         }
                         _ => {}
@@ -96,6 +115,19 @@ pub fn touch(argc: i32, argv: *const *const u8) -> i32 {
             None => {
                 io::write_str(2, b"touch: invalid date format '");
                 io::write_all(2, ts);
+                io::write_str(2, b"'\n");
+                return 1;
+            }
+        }
+    } else if let Some(ds) = date_str {
+        match parse_date_time(ds) {
+            Some((sec, us)) => {
+                usec = us;
+                Some((sec, sec))
+            }
+            None => {
+                io::write_str(2, b"touch: invalid date format '");
+                io::write_all(2, ds);
                 io::write_str(2, b"'\n");
                 return 1;
             }
@@ -188,7 +220,7 @@ pub fn touch(argc: i32, argv: *const *const u8) -> i32 {
                             } else {
                                 st2.st_atime
                             },
-                            tv_usec: 0,
+                            tv_usec: if access_only { usec as _ } else { 0 },
                         },
                         libc::timeval {
                             tv_sec: if mod_only {
@@ -196,7 +228,7 @@ pub fn touch(argc: i32, argv: *const *const u8) -> i32 {
                             } else {
                                 st2.st_mtime
                             },
-                            tv_usec: 0,
+                            tv_usec: if mod_only { usec as _ } else { 0 },
                         },
                     ];
                     if unsafe { libc::utimes(path.as_ptr() as *const libc::c_char, times.as_ptr()) }
@@ -277,6 +309,91 @@ fn parse_touch_time(s: &[u8]) -> Option<(i64, i64)> {
     }
 
     Some((epoch as i64, 0))
+}
+
+/// Parse touch -d date_time: YYYY-MM-DDThh:mm:SS[.frac][Z]
+/// (YYYY: four or more digits; 'T' may be a space; ',' may replace '.').
+/// Without 'Z' the time is local time. Returns (seconds since epoch, microseconds)
+fn parse_date_time(s: &[u8]) -> Option<(i64, i64)> {
+    let dash = s.iter().position(|&c| c == b'-')?;
+    if dash < 4 {
+        return None;
+    }
+    let mut year: i64 = 0;
+    for &c in &s[..dash] {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        year = year.checked_mul(10)?.checked_add((c - b'0') as i64)?;
+    }
+
+    // "-MM-DDThh:mm:SS"
+    let r = &s[dash..];
+    if r.len() < 15
+        || r[3] != b'-'
+        || (r[6] != b'T' && r[6] != b' ')
+        || r[9] != b':'
+        || r[12] != b':'
+    {
+        return None;
+    }
+    let month = parse_2digits(&r[1..3])? as i64;
+    let day = parse_2digits(&r[4..6])? as i64;
+    let hour = parse_2digits(&r[7..9])? as i64;
+    let min = parse_2digits(&r[10..12])? as i64;
+    let sec = parse_2digits(&r[13..15])? as i64;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let mut rest = &r[15..];
+    let mut usec: i64 = 0;
+    if let Some(b'.' | b',') = rest.first() {
+        let n = rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        for k in 0..6 {
+            usec = usec * 10
+                + if k < n {
+                    (rest[1 + k] - b'0') as i64
+                } else {
+                    0
+                };
+        }
+        rest = &rest[1 + n..];
+    }
+
+    let epoch = match rest {
+        b"Z" => days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec,
+        b"" => {
+            let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+            tm.tm_year = i32::try_from(year - 1900).ok()?;
+            tm.tm_mon = (month - 1) as i32;
+            tm.tm_mday = day as i32;
+            tm.tm_hour = hour as i32;
+            tm.tm_min = min as i32;
+            tm.tm_sec = sec as i32;
+            tm.tm_isdst = -1;
+            let t = unsafe { libc::mktime(&mut tm) };
+            if t == -1 {
+                return None;
+            }
+            t as i64
+        }
+        _ => return None,
+    };
+    Some((epoch, usec))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
 }
 
 /// Parse a 2-digit decimal number
