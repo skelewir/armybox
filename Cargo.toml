@@ -442,6 +442,8 @@ uuencode = []
 uuidgen = []
 which = []
 sqlite3 = ["alloc", "dep:sqlite-sys"]  # SQLite library (vendored C; needs a target C compiler)
+# Experiment: sqlite3 applet on Turso (Rust, needs std) instead of SQLite C
+sqlite3-turso = ["std", "sqlite3", "sqlite-sys/turso"]
 
 # --- Editors ---
 vi = []            # includes view alias

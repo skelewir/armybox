@@ -2,6 +2,9 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=vendor");
+    if std::env::var_os("CARGO_FEATURE_TURSO").is_some() {
+        return; // turso_sqlite3 provides the C API
+    }
     cc::Build::new()
         .file("vendor/sqlite3.c")
         .include("vendor")

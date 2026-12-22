@@ -6,6 +6,23 @@
 
 use core::ffi::{c_char, c_int, c_uchar, c_void};
 
+#[cfg(feature = "turso")]
+extern crate turso_sqlite3;
+
+// Functions that turso_sqlite3 does not export
+#[cfg(feature = "turso")]
+pub unsafe fn sqlite3_sourceid() -> *const c_char {
+    c"turso".as_ptr()
+}
+#[cfg(feature = "turso")]
+pub unsafe fn sqlite3_error_offset(_db: *mut sqlite3) -> c_int {
+    -1
+}
+#[cfg(feature = "turso")]
+pub unsafe fn sqlite3_keyword_check(_name: *const c_char, _n: c_int) -> c_int {
+    0
+}
+
 /// Database connection handle.
 #[repr(C)]
 pub struct sqlite3 {
@@ -38,6 +55,7 @@ pub const SQLITE_TRANSIENT: isize = -1;
 
 unsafe extern "C" {
     pub fn sqlite3_libversion() -> *const c_char;
+    #[cfg(not(feature = "turso"))]
     pub fn sqlite3_sourceid() -> *const c_char;
     pub fn sqlite3_open_v2(
         filename: *const c_char,
@@ -47,6 +65,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
     pub fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+    #[cfg(not(feature = "turso"))]
     pub fn sqlite3_error_offset(db: *mut sqlite3) -> c_int;
     pub fn sqlite3_prepare_v2(
         db: *mut sqlite3,
@@ -80,6 +99,7 @@ unsafe extern "C" {
     pub fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
     pub fn sqlite3_db_filename(db: *mut sqlite3, schema: *const c_char) -> *const c_char;
     pub fn sqlite3_db_readonly(db: *mut sqlite3, schema: *const c_char) -> c_int;
+    #[cfg(not(feature = "turso"))]
     pub fn sqlite3_keyword_check(name: *const c_char, n: c_int) -> c_int;
     pub fn sqlite3_mprintf(fmt: *const c_char, ...) -> *mut c_char;
     pub fn sqlite3_free(p: *mut c_void);
