@@ -8,11 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `sqlite3` applet: the upstream SQLite 3.55.0 command-line shell. The
-  amalgamation (`sqlite3.c`, `sqlite3.h`, `shell.c`) is vendored in
-  `crates/sqlite-cli` and compiled with a C compiler. The `sqlite3` feature
-  is in `full`: it adds about 2 MB, and each target now needs a C compiler
-  (CI cross-check uses `cross` for this). No `.load` and no line editing.
+- `sqlite3` applet: an SQLite command-line shell written for armybox in
+  Rust, on the SQLite 3.55.0 library (amalgamation vendored in
+  `crates/sqlite-sys`, stock features, compiled with a C compiler). It
+  follows upstream `sqlite3` for its options, error messages and output modes
+  (list, csv, tabs, line, column, json, insert, quote) and implements
+  `.bail .changes .databases .dump .echo .exit .headers .help .import
+  .indexes .mode .nullvalue .open .output .print .quit .read .schema
+  .separator .show .tables .timeout`. In `full`: it adds about 795 KB, and
+  each target now needs a C compiler (CI cross-check uses `cross` for this).
+  No `.load` and no line editing. Usage errors exit with 2, not 1.
 - `top` is now an interactive real-time process viewer instead of a one-shot
   `ps` wrapper. It is a port of BusyBox 1.36.1's `procps/top.c` for the
   configuration embedded systems ship (global CPU percentages, per-process

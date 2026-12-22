@@ -1,10 +1,10 @@
 [package]
-name = "sqlite-cli"
+name = "sqlite-sys"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
-description = "SQLite 3.55.0 command-line shell (upstream shell.c) as a callable C function"
+description = "SQLite 3.55.0 library (vendored amalgamation) and the FFI declarations armybox uses"
 repository = "https://github.com/quinnjr/armybox"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
