@@ -12,10 +12,12 @@ readme = "README.md"
 [features]
 # Experiment: link Turso's SQLite C API (turso_sqlite3, needs std) instead of
 # compiling the vendored SQLite
-turso = ["dep:turso_sqlite3"]
+turso = ["dep:turso_sqlite3", "dep:tracing"]
 
 [dependencies]
 turso_sqlite3 = { git = "https://github.com/tursodatabase/turso", rev = "ef744746f177b6a5a4a327ced4de0dd224cc9f50", optional = true }
+# Compile out Turso's log calls (features add up across the build)
+tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"], optional = true }
 
 [build-dependencies]
 cc = "1"

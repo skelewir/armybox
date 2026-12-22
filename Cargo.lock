@@ -1804,6 +1804,7 @@ name = "sqlite-sys"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "tracing",
  "turso_sqlite3",
 ]
 
