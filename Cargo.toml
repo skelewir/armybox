@@ -1,5 +1,7 @@
 [workspace]
 members = [".", "crates/abp", "crates/zstd-nostd"]
+# Compiles C (SQLite): build it only when the "sqlite3" feature asks for it
+exclude = ["crates/sqlite-cli"]
 
 [package]
 name = "armybox"
@@ -441,6 +443,7 @@ uudecode = []
 uuencode = []
 uuidgen = []
 which = []
+sqlite3 = ["dep:sqlite-cli"]  # SQLite CLI (vendored C); not in "full"
 
 # --- Editors ---
 vi = []            # includes view alias
@@ -468,6 +471,7 @@ abp = ["alloc", "dep:abp"]  # Armybox Package Manager (ABP)
 libc = "0.2"
 abp = { version = "0.2.1", path = "crates/abp", optional = true, default-features = false, features = ["alloc"] }
 zstd-nostd = { version = "0.2.0", path = "crates/zstd-nostd", optional = true, default-features = false, features = ["alloc"] }
+sqlite-cli = { version = "0.1.0", path = "crates/sqlite-cli", optional = true }
 
 [dev-dependencies]
 # Tests and benches only (benches/ run the binary under criterion)

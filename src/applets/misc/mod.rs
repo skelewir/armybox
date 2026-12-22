@@ -47,6 +47,8 @@ mod pwgen;
 mod readelf;
 #[cfg(feature = "screen")]
 mod screen;
+#[cfg(feature = "sqlite3")]
+mod sqlite3;
 #[cfg(feature = "terminal")]
 mod terminal;
 #[cfg(feature = "test")]
@@ -113,6 +115,8 @@ pub use pwgen::pwgen;
 pub use readelf::readelf;
 #[cfg(feature = "screen")]
 pub use screen::screen;
+#[cfg(feature = "sqlite3")]
+pub use sqlite3::sqlite3;
 #[cfg(feature = "terminal")]
 pub use terminal::{clear, reset};
 #[cfg(feature = "test")]

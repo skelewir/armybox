@@ -201,6 +201,7 @@ mod process;
     feature = "boolean",
     feature = "test",
     feature = "which",
+    feature = "sqlite3",
     feature = "expr",
     feature = "time",
     feature = "mesg",
@@ -1098,6 +1099,10 @@ pub fn find_applet(name: &[u8]) -> Option<fn(i32, *const *const u8) -> i32> {
     #[cfg(feature = "which")]
     if name == b"which" {
         return Some(misc::which);
+    }
+    #[cfg(feature = "sqlite3")]
+    if name == b"sqlite3" {
+        return Some(misc::sqlite3);
     }
     #[cfg(feature = "expr")]
     if name == b"expr" {
@@ -2045,6 +2050,8 @@ pub fn list_applets() {
     io::write_str(1, b"sort\n");
     #[cfg(feature = "split")]
     io::write_str(1, b"split\n");
+    #[cfg(feature = "sqlite3")]
+    io::write_str(1, b"sqlite3\n");
     #[cfg(feature = "ss")]
     io::write_str(1, b"ss\n");
     #[cfg(feature = "stat")]
